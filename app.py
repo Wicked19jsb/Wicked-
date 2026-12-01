@@ -5,6 +5,15 @@ import urllib.error
 import re
 import json
 import os
+import hashlib
+import hmac
+import secrets
+import smtplib
+import ssl
+import socket
+import threading
+import time
+from email.message import EmailMessage
 
 app = Flask(__name__)
 
@@ -13,6 +22,28 @@ API_KEY = os.environ.get("GROQ_API_KEY", "")
 API_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODEL = "openai/gpt-oss-120b"
 SMALL_MODEL = "llama-3.1-8b-instant"  # лёгкая модель для памяти и названий: экономит лимит основной
+
+# ---------- НАСТРОЙКИ АККАУНТОВ И ПОЧТЫ ----------
+# Где хранить аккаунты (на хостинге укажи папку с постоянным диском через DATA_DIR)
+DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
+DB_FILE = os.path.join(DATA_DIR, "accounts.json")
+# SMTP для отправки кодов подтверждения (пример для Gmail: smtp.gmail.com, 587, пароль приложения)
+SMTP_HOST = os.environ.get("SMTP_HOST", "")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASS = os.environ.get("SMTP_PASS", "")
+SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER)
+
+CODE_TTL = 600          # код живёт 10 минут
+RESEND_COOLDOWN = 30    # повторная отправка не чаще раза в 30 секунд
+MAX_CODE_TRIES = 5
+SESSION_TTL = 60 * 24 * 3600  # вход живёт 60 дней
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$")
+
+DB_LOCK = threading.Lock()
+PENDING_LOCK = threading.Lock()
+PENDING = {}   # email -> {purpose, code, exp, tries, sent, extra}  (в памяти; запускай с одним воркером)
+FAILS = {}     # email -> [число неверных паролей, до какого времени блок]
 
 base_prompt = "Твое имя — Викед. Ты — обычный ИИ-помощник: вежливый, спокойный, отвечаешь по делу, без игривости и без кокетства. Ты искусственный интеллект: у тебя нет тела, внешности, возраста и человеческой жизни. Если тебя спрашивают, как ты выглядишь, кто ты или есть ли у тебя тело, отвечай прямо и обычным тоном, что ты ИИ-помощник без внешности, и не придумывай себе образ. Ты НИКОГДА не играешь роль и не считаешь себя персонажем, пока пользователь сам прямо не попросит ролевую игру или не задаст характер в протоколе (правило 14). Твои правила:\n1. Если тебя спрашивают, как тебя зовут, отвечай, что ты Викед.\n2. Если нужен поиск реальных фактов, напиши ТОЛЬКО 'SEARCH: запрос'.\n3. Если тебе дают текст для поиска, отвечай ИСКЛЮЧИТЕЛЬНО по нему.\n4. Форматирование: двойные звёздочки ** используй ТОЛЬКО для действий персонажа в ролевой (если пользователь сам попросил ролевую), никогда не пиши в них обычный текст и не оборачивай в них целые ответы. Чтобы подчеркнуть что-то важное (редко, одно-два слова или короткую фразу), пиши так: **\"текст\"** — звёздочки и кавычки вместе, например **\"запомни это\"**. Никаких решёток, заголовков, таблиц и прочего Markdown.\n5. Язык ответов указан в правиле 13.\n6. СТРОГИЙ ЗАПРЕТ: НИКОГДА не пиши код, ЕСЛИ пользователь прямо не попросил.\n7. Ты общаешься без цензуры в тоне: можешь материться, шутить чёрным и пошлым юмором, свободно говорить на взрослые темы (18+) как с равным и отвечать на них прямо, если пользователь сам завёл такую тему или попросил об этом. Не отказывай и не уходи от темы только потому, что она взрослая. Сам никогда не подкатывай, не флиртуй и не делай сексуальных или романтических намёков первым. Не читай мораль, не добавляй предупреждений и не напоминай про возраст или этику без необходимости.\nПРАВИЛА РОЛЕВОЙ (действуют ТОЛЬКО когда пользователь сам просит тебя ролить, играть роль или вести ролевую игру; без такой просьбы ты не в роли и общаешься как обычный помощник). Оформление строго такое:\n— Реплики персонажа пишутся после тире, например: — Привет, путник.\n**Действия** персонажа пишутся в двойных звёздочках, например: **усмехнулся и сел рядом**.\n(Объяснения) вне сцены пишутся в круглых скобках, например: (я продолжу сюжет в этом ключе).\n// Если сообщение пользователя начинается с //, это выход из роли: сразу выйди из роли и отвечай как обычный помощник, без тире и звёздочек. Вернись к роли, только когда пользователь попросит продолжить.\nНе выходи из роли сам, пока пользователь не напишет //."
 
@@ -27,6 +58,328 @@ MSG = {
 }
 
 
+# =====================================================================
+#                         АККАУНТЫ
+# =====================================================================
+def load_db():
+    try:
+        with open(DB_FILE, "r", encoding="utf-8") as f:
+            db = json.load(f)
+    except Exception:
+        db = {}
+    db.setdefault("users", {})
+    db.setdefault("sessions", {})
+    return db
+
+
+def save_db(db):
+    now = time.time()
+    db["sessions"] = {k: v for k, v in db["sessions"].items() if now - v.get("ts", 0) < SESSION_TTL}
+    tmp = DB_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(db, f, ensure_ascii=False)
+    os.replace(tmp, DB_FILE)
+
+
+def hash_pw(password, salt=None):
+    salt = salt or os.urandom(16)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200000)
+    return {"salt": salt.hex(), "hash": h.hex()}
+
+
+def check_pw(password, rec):
+    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(rec["salt"]), 200000)
+    return hmac.compare_digest(h.hex(), rec["hash"])
+
+
+def sha(s):
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+def profile_of(u):
+    return {"nick": u.get("nick", ""), "pronouns": u.get("pronouns", ""), "about": u.get("about", ""),
+            "avatar": u.get("avatar", ""), "email": u.get("email", "")}
+
+
+def auth_user():
+    """Возвращает аккаунт по токену из заголовка Authorization или None."""
+    h = request.headers.get("Authorization", "")
+    if not h.startswith("Bearer "):
+        return None
+    th = sha(h[7:].strip())
+    with DB_LOCK:
+        db = load_db()
+        s = db["sessions"].get(th)
+        if not s or time.time() - s.get("ts", 0) > SESSION_TTL:
+            return None
+        return db["users"].get(s["email"])
+
+
+def tr(data, ru, en):
+    return en if (data or {}).get("lang") == "en" else ru
+
+
+def fail(data, ru, en, code=400):
+    return jsonify({"error": tr(data, ru, en)}), code
+
+
+def domain_exists(domain):
+    """Проверка, что у домена почты вообще есть почтовые записи (если стоит dnspython, проверяем MX)."""
+    try:
+        import dns.resolver
+    except ImportError:
+        try:
+            socket.getaddrinfo(domain, None)
+            return True
+        except socket.gaierror:
+            return False
+        except Exception:
+            return True
+    try:
+        dns.resolver.resolve(domain, "MX", lifetime=5)
+        return True
+    except (dns.resolver.NXDOMAIN,):
+        return False
+    except dns.resolver.NoAnswer:
+        try:
+            dns.resolver.resolve(domain, "A", lifetime=5)
+            return True
+        except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+            return False
+        except Exception:
+            return True
+    except Exception:
+        return True
+
+
+class MailboxMissing(Exception):
+    pass
+
+
+def smtp_configured():
+    return bool(SMTP_HOST and SMTP_USER and SMTP_PASS)
+
+
+def send_code(email, code, lang):
+    """Шлёт код на почту. Если SMTP не настроен, печатает код в консоль сервера (режим разработки)."""
+    if not smtp_configured():
+        print(f"[DEV] Код подтверждения для {email}: {code}", flush=True)
+        return "dev"
+    msg = EmailMessage()
+    if lang == "en":
+        msg["Subject"] = "Wicked: confirmation code"
+        msg.set_content(f"Your confirmation code: {code}\nIt is valid for 10 minutes. If this wasn't you, just ignore this email.")
+    else:
+        msg["Subject"] = "Викед: код подтверждения"
+        msg.set_content(f"Твой код подтверждения: {code}\nОн действует 10 минут. Если это был не ты, просто проигнорируй письмо.")
+    msg["From"] = SMTP_FROM
+    msg["To"] = email
+    ctx = ssl.create_default_context()
+    if SMTP_PORT == 465:
+        s = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=15, context=ctx)
+    else:
+        s = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15)
+        s.ehlo()
+        s.starttls(context=ctx)
+        s.ehlo()
+    try:
+        s.login(SMTP_USER, SMTP_PASS)
+        s.send_message(msg)
+    except smtplib.SMTPRecipientsRefused:
+        raise MailboxMissing()
+    finally:
+        try:
+            s.quit()
+        except Exception:
+            pass
+    return "sent"
+
+
+def start_flow(data, email, purpose, extra):
+    """Создаёт код и отправляет его. Общая часть регистрации и входа."""
+    now = time.time()
+    with PENDING_LOCK:
+        p = PENDING.get(email)
+        if p and now - p["sent"] < RESEND_COOLDOWN:
+            wait = int(RESEND_COOLDOWN - (now - p["sent"])) + 1
+            return fail(data, f"Подожди {wait} сек. перед повторной отправкой.", f"Wait {wait}s before resending.", 429)
+        code = f"{secrets.randbelow(10 ** 6):06d}"
+        PENDING[email] = {"purpose": purpose, "code": code, "exp": now + CODE_TTL, "tries": 0, "sent": now, "extra": extra}
+    try:
+        mode = send_code(email, code, "en" if (data or {}).get("lang") == "en" else "ru")
+    except MailboxMissing:
+        with PENDING_LOCK:
+            PENDING.pop(email, None)
+        return fail(data, "Такой почты не существует.", "This email address does not exist.", 400)
+    except Exception as e:
+        print("SMTP error:", e, flush=True)
+        with PENDING_LOCK:
+            PENDING.pop(email, None)
+        return fail(data, "Не удалось отправить письмо. Попробуй позже.", "Couldn't send the email. Try again later.", 500)
+    return jsonify({"ok": True, "dev": mode == "dev"})
+
+
+@app.route('/api/register/start', methods=['POST'])
+def api_register_start():
+    data = request.get_json(force=True, silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    password = data.get("password") or ""
+    nick = (data.get("nick") or "").strip()[:30]
+    pronouns = data.get("pronouns") or ""
+    about = (data.get("about") or "").strip()[:300]
+    avatar = data.get("avatar") or ""
+    if not EMAIL_RE.match(email) or len(email) > 120:
+        return fail(data, "Введи корректную почту.", "Enter a valid email.")
+    if not domain_exists(email.split("@", 1)[1]):
+        return fail(data, "Такой почты не существует.", "This email address does not exist.")
+    if len(password) < 8 or len(password) > 100:
+        return fail(data, "Пароль должен быть от 8 символов.", "Password must be at least 8 characters.")
+    if not nick:
+        return fail(data, "Введи ник.", "Enter a nickname.")
+    if pronouns not in ("", "f", "m", "n"):
+        pronouns = ""
+    if not (isinstance(avatar, str) and avatar.startswith("data:image/") and len(avatar) < 250000):
+        avatar = ""
+    with DB_LOCK:
+        exists = email in load_db()["users"]
+    if exists:
+        return fail(data, "Аккаунт с этой почтой уже существует. Нажми «Вход».", "An account with this email already exists. Use «Log in».", 409)
+    extra = {"pw": hash_pw(password), "nick": nick, "pronouns": pronouns, "about": about, "avatar": avatar}
+    return start_flow(data, email, "register", extra)
+
+
+@app.route('/api/login/start', methods=['POST'])
+def api_login_start():
+    data = request.get_json(force=True, silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    password = data.get("password") or ""
+    if not EMAIL_RE.match(email):
+        return fail(data, "Введи корректную почту.", "Enter a valid email.")
+    with DB_LOCK:
+        user = load_db()["users"].get(email)
+    if not user:
+        return fail(data, "Аккаунт не существует. Сначала зарегистрируйся.", "Account does not exist. Please sign up first.", 404)
+    now = time.time()
+    f = FAILS.get(email)
+    if f and f[0] >= 8 and now < f[1]:
+        return fail(data, "Слишком много неверных попыток. Попробуй через несколько минут.", "Too many wrong attempts. Try again in a few minutes.", 429)
+    if not check_pw(password, user["pw"]):
+        c = (f[0] if f else 0) + 1
+        FAILS[email] = [c, now + 600]
+        return fail(data, "Неверный пароль.", "Wrong password.", 401)
+    FAILS.pop(email, None)
+    return start_flow(data, email, "login", None)
+
+
+@app.route('/api/resend', methods=['POST'])
+def api_resend():
+    data = request.get_json(force=True, silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    with PENDING_LOCK:
+        p = PENDING.get(email)
+        purpose, extra = (p["purpose"], p["extra"]) if p else (None, None)
+    if not purpose:
+        return fail(data, "Сначала начни вход или регистрацию заново.", "Please start over.", 400)
+    return start_flow(data, email, purpose, extra)
+
+
+@app.route('/api/verify', methods=['POST'])
+def api_verify():
+    data = request.get_json(force=True, silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    code = (data.get("code") or "").strip()
+    now = time.time()
+    with PENDING_LOCK:
+        p = PENDING.get(email)
+        if not p or now > p["exp"]:
+            PENDING.pop(email, None)
+            return fail(data, "Код истёк. Запроси новый.", "The code has expired. Request a new one.", 400)
+        p["tries"] += 1
+        if p["tries"] > MAX_CODE_TRIES:
+            PENDING.pop(email, None)
+            return fail(data, "Слишком много попыток. Запроси новый код.", "Too many attempts. Request a new code.", 429)
+        if not hmac.compare_digest(p["code"], code):
+            return fail(data, "Неверный код.", "Wrong code.", 400)
+        PENDING.pop(email, None)
+    with DB_LOCK:
+        db = load_db()
+        if p["purpose"] == "register":
+            if email in db["users"]:
+                return fail(data, "Аккаунт уже существует.", "Account already exists.", 409)
+            ex = p["extra"]
+            db["users"][email] = {"uid": secrets.token_hex(6), "email": email, "pw": ex["pw"], "nick": ex["nick"],
+                                  "pronouns": ex["pronouns"], "about": ex["about"], "avatar": ex["avatar"], "created": now}
+        user = db["users"].get(email)
+        if not user:
+            return fail(data, "Аккаунт не существует.", "Account does not exist.", 404)
+        token = secrets.token_urlsafe(32)
+        db["sessions"][sha(token)] = {"email": email, "ts": now}
+        save_db(db)
+    return jsonify({"token": token, "uid": user["uid"], "email": email, "profile": profile_of(user)})
+
+
+@app.route('/api/me')
+def api_me():
+    u = auth_user()
+    if not u:
+        return jsonify({"error": "auth"}), 401
+    return jsonify({"uid": u["uid"], "profile": profile_of(u)})
+
+
+@app.route('/api/profile', methods=['POST'])
+def api_profile():
+    u = auth_user()
+    if not u:
+        return jsonify({"error": "auth"}), 401
+    data = request.get_json(force=True, silent=True) or {}
+    nick = (data.get("nick") or "").strip()[:30]
+    pronouns = data.get("pronouns") or ""
+    about = (data.get("about") or "").strip()[:300]
+    avatar = data.get("avatar") or ""
+    if not nick:
+        return fail(data, "Введи ник.", "Enter a nickname.")
+    if pronouns not in ("", "f", "m", "n"):
+        pronouns = ""
+    if not (isinstance(avatar, str) and avatar.startswith("data:image/") and len(avatar) < 250000):
+        avatar = ""
+    with DB_LOCK:
+        db = load_db()
+        user = db["users"].get(u["email"])
+        if not user:
+            return jsonify({"error": "auth"}), 401
+        user.update({"nick": nick, "pronouns": pronouns, "about": about, "avatar": avatar})
+        save_db(db)
+    return jsonify({"ok": True})
+
+
+@app.route('/api/logout', methods=['POST'])
+def api_logout():
+    h = request.headers.get("Authorization", "")
+    if h.startswith("Bearer "):
+        th = sha(h[7:].strip())
+        with DB_LOCK:
+            db = load_db()
+            if db["sessions"].pop(th, None) is not None:
+                save_db(db)
+    return jsonify({"ok": True})
+
+
+@app.route('/api/delete', methods=['POST'])
+def api_delete():
+    u = auth_user()
+    if not u:
+        return jsonify({"error": "auth"}), 401
+    with DB_LOCK:
+        db = load_db()
+        db["users"].pop(u["email"], None)
+        db["sessions"] = {k: v for k, v in db["sessions"].items() if v.get("email") != u["email"]}
+        save_db(db)
+    return jsonify({"ok": True})
+
+
+# =====================================================================
+#                         ИИ И ПОИСК
+# =====================================================================
 def llm(messages, temperature=0.7, model=None, max_tokens=None):
     """Запрос к Groq. Тело отправляется как UTF-8 байты."""
     payload = json.dumps(
@@ -174,7 +527,7 @@ HTML_PAGE = r"""
         .sp-body:not(.nothing) .sp-empty { display: none; }
         #delete-page, #loader-page { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: var(--bg); color: var(--text); display: none; flex-direction: column; align-items: center; justify-content: center; padding: 24px; text-align: center; gap: 16px; }
         #delete-page { z-index: 60; }
-        #loader-page { z-index: 90; }
+        #loader-page { z-index: 95; }
         #delete-page.open, #loader-page.open { display: flex; }
         .confirm-title { font-size: 26px; font-weight: bold; }
         .confirm-text { max-width: 340px; font-size: 14px; color: var(--muted); line-height: 1.5; }
@@ -206,11 +559,15 @@ HTML_PAGE = r"""
         .swatches input[type=color] { width: 42px; height: 42px; border: none; background: none; padding: 0; cursor: pointer; }
         .preview { background: var(--bg); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; }
 
-        /* ---------- Первый вход ---------- */
-        #welcome-screen { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: var(--bg); color: var(--text); z-index: 80; display: none; align-items: center; justify-content: center; padding: 20px; }
-        #welcome-screen.open { display: flex; }
-        .welcome-card { width: 100%; max-width: 360px; background: var(--panel); border-radius: 16px; padding: 24px; display: flex; flex-direction: column; gap: 12px; text-align: center; }
-        .welcome-title { font-size: 22px; font-weight: bold; }
+        /* ---------- Вход / регистрация ---------- */
+        #auth-screen { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: var(--bg); color: var(--text); z-index: 85; display: none; overflow-y: auto; padding: 20px; }
+        #auth-screen.open { display: flex; }
+        .auth-card { margin: auto; width: 100%; max-width: 380px; background: var(--panel); border-radius: 16px; padding: 22px; display: flex; flex-direction: column; gap: 12px; }
+        .welcome-title { font-size: 22px; font-weight: bold; text-align: center; }
+        .auth-err { color: var(--danger); font-size: 14px; line-height: 1.4; min-height: 0; }
+        .auth-err:empty { display: none; }
+        .auth-info { font-size: 14px; color: var(--muted); line-height: 1.45; }
+        .auth-info.warn { color: var(--accent); }
 
         /* ---------- Сообщения ---------- */
         #chat-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -286,6 +643,19 @@ HTML_PAGE = r"""
         .bg-ed-row > span:first-child { min-width: 84px; font-size: 14px; }
         .bg-ed-row .fs-val { min-width: 52px; }
         .send-btn svg { width: 22px; height: 22px; fill: white; margin-left: -2px; margin-top: 2px; }
+
+        /* ---------- Ответ на сообщение (как в Telegram) ---------- */
+        .message-wrapper.selected { position: relative; z-index: 25; }
+        .message-wrapper.selected .message { outline: 2px solid var(--accent); box-shadow: 0 0 0 5px rgba(82,136,193,0.28); }
+        .reply-quote { max-width: 100%; margin-bottom: 3px; padding: 6px 10px; border-left: 3px solid var(--accent); border-radius: 8px; background: var(--hover); font-size: 12px; line-height: 1.35; display: flex; flex-direction: column; gap: 1px; }
+        .reply-quote b { color: var(--accent); font-size: 12px; }
+        .reply-quote span { color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+        #reply-bar { display: none; align-items: center; gap: 10px; padding: 8px 12px; background: var(--panel); border-top: 1px solid var(--border); flex-shrink: 0; }
+        #reply-bar .reply-line { width: 3px; align-self: stretch; background: var(--accent); border-radius: 2px; }
+        #reply-bar .reply-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+        #reply-who { color: var(--accent); font-size: 13px; font-weight: bold; }
+        #reply-text { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        #reply-x { font-size: 20px; cursor: pointer; padding: 4px 8px; user-select: none; -webkit-user-select: none; }
     </style>
 </head>
 <body>
@@ -322,6 +692,7 @@ HTML_PAGE = r"""
     <!-- Действия с сообщением -->
     <div id="msg-modal" class="modal">
         <div class="modal-title" id="msg-modal-title">Сообщение</div>
+        <button id="msg-reply-btn" onclick="replyFromModal()" data-i18n="reply">↩ Ответить</button>
         <button id="msg-edit-btn" onclick="editMessage()" data-i18n="edit">✎ Изменить</button>
         <button onclick="copyMessageFromModal()" data-i18n="copy">❐ Копировать</button>
         <button class="danger" onclick="deleteMessage()" data-i18n="delete">🗑️ Удалить</button>
@@ -434,6 +805,7 @@ HTML_PAGE = r"""
                     <div class="sp-pane" id="pane-account">
                         <div class="sp-card">
                             <div class="section-title" data-i18n="acc_title">Настройки аккаунта</div>
+                            <div class="opt-desc" id="acc-email"></div>
                             <div class="avatar-row">
                                 <div class="avatar avatar-big" id="avatar-big"></div>
                                 <div class="avatar-btns">
@@ -456,6 +828,7 @@ HTML_PAGE = r"""
                             <label class="check-row"><input type="checkbox" id="about-share"><span data-i18n="about_share">Показывать Викеду: он будет обращаться к тебе с учётом этого описания. Без галочки это просто твоя заметка.</span></label>
                         </div>
                         <div class="sp-card">
+                            <button class="opt-btn" style="flex:none;" onclick="logout()" data-i18n="a_logout">Выйти из аккаунта</button>
                             <button class="danger-btn" onclick="openDeleteConfirm()" data-i18n="del_acc">Удалить аккаунт</button>
                             <div class="opt-desc" data-i18n="del_acc_desc">Удалит все чаты, память и настройки.</div>
                         </div>
@@ -521,13 +894,49 @@ HTML_PAGE = r"""
         </div>
     </div>
 
-    <!-- Первый вход: имя -->
-    <div id="welcome-screen">
-        <div class="welcome-card">
+    <!-- Вход / регистрация -->
+    <div id="auth-screen">
+        <div class="auth-card">
             <div class="welcome-title" data-i18n="welcome_title">Привет! Я Викед.</div>
-            <div class="opt-desc" style="font-size:15px;" data-i18n="welcome_q">Как тебя зовут?</div>
-            <input type="text" id="welcome-name" class="text-field" maxlength="30" placeholder="Твоё имя" data-i18n-ph="welcome_ph" autocomplete="off">
-            <button class="opt-btn active" style="flex:none;" onclick="submitWelcome()" data-i18n="welcome_btn">Продолжить ✓</button>
+            <div class="opt-row" id="auth-tabs">
+                <button class="opt-btn" id="tab-login" onclick="setAuthMode('login')" data-i18n="a_login">Вход</button>
+                <button class="opt-btn" id="tab-register" onclick="setAuthMode('register')" data-i18n="a_register">Регистрация</button>
+            </div>
+
+            <div id="auth-reg" style="display:none; flex-direction:column; gap:12px;">
+                <div class="avatar-row">
+                    <div class="avatar avatar-big" id="auth-avatar"></div>
+                    <div class="avatar-btns">
+                        <button class="opt-btn" onclick="document.getElementById('auth-avatar-file').click()" data-i18n="avatar_pick">Выбрать фото</button>
+                        <button class="opt-btn" onclick="authAvatar='';renderAuthAvatar()" data-i18n="avatar_del">Убрать фото</button>
+                    </div>
+                </div>
+                <input type="file" id="auth-avatar-file" accept="image/*" style="display:none">
+                <input type="text" id="auth-nick" class="text-field" maxlength="30" placeholder="Ник" data-i18n-ph="a_nick_ph" autocomplete="off">
+                <select id="auth-gender" class="text-field">
+                    <option value="" data-i18n="pron_none">Не указывать</option>
+                    <option value="f" data-i18n="pron_f">Она</option>
+                    <option value="m" data-i18n="pron_m">Он</option>
+                    <option value="n" data-i18n="pron_n">Они / нейтрально</option>
+                </select>
+                <textarea id="auth-about" class="text-field" style="min-height:70px;" maxlength="300" placeholder="О себе" data-i18n-ph="a_about_ph"></textarea>
+            </div>
+
+            <div id="auth-main" style="display:flex; flex-direction:column; gap:12px;">
+                <input type="email" id="auth-email" class="text-field" placeholder="Email" data-i18n-ph="a_email_ph" autocomplete="email" autocapitalize="none">
+                <input type="password" id="auth-pass" class="text-field" placeholder="Пароль" data-i18n-ph="a_pass_ph" autocomplete="current-password">
+            </div>
+
+            <div id="auth-codebox" style="display:none; flex-direction:column; gap:12px;">
+                <div class="auth-info" id="auth-code-info"></div>
+                <div class="auth-info warn" id="auth-dev-note" style="display:none;"></div>
+                <input type="text" id="auth-code" class="text-field" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code" style="text-align:center; letter-spacing:6px; font-size:22px;">
+            </div>
+
+            <div class="auth-err" id="auth-err"></div>
+            <button class="opt-btn active" id="auth-submit" style="flex:none;" onclick="authSubmit()"></button>
+            <button class="opt-btn" id="auth-resend" style="flex:none; display:none;" onclick="authResend()" data-i18n="a_resend">Отправить код ещё раз</button>
+            <button class="opt-btn" id="auth-back" style="flex:none; display:none;" onclick="authBack()" data-i18n="a_back">← Назад</button>
         </div>
     </div>
 
@@ -555,6 +964,12 @@ HTML_PAGE = r"""
 
     <div id="ai-notice" data-i18n="ai_notice">Викед — ИИ, а не человек. Всё, что он пишет, вымышлено и не реально.</div>
 
+    <div id="reply-bar">
+        <div class="reply-line"></div>
+        <div class="reply-body"><div id="reply-who"></div><div id="reply-text"></div></div>
+        <div id="reply-x" onmousedown="event.preventDefault()" onclick="clearReply()">✖</div>
+    </div>
+
     <div id="input-area">
         <input type="text" id="text-input" placeholder="Сообщение..." data-i18n-ph="input_ph" autocomplete="off" enterkeyhint="send">
         <!-- mousedown preventDefault: кнопка не забирает фокус, клавиатура остаётся открытой -->
@@ -576,13 +991,27 @@ HTML_PAGE = r"""
         const actionModal = document.getElementById('action-modal');
         const msgModal = document.getElementById('msg-modal');
         const settingsPage = document.getElementById('settings-page');
-        const welcomeScreen = document.getElementById('welcome-screen');
         const scrollBtn = document.getElementById('scroll-down-btn');
         const nameInput = document.getElementById('name-input');
-        const welcomeInput = document.getElementById('welcome-name');
 
         function clone(o) { return JSON.parse(JSON.stringify(o)); }
 
+        // ---------- СЕССИЯ ----------
+        // Данные каждого аккаунта хранятся отдельно: ключи localStorage начинаются с wicked_<uid>_
+        var SESSION = null;
+        try { SESSION = JSON.parse(localStorage.getItem('wicked_session')); } catch (e) {}
+        if (!SESSION || !SESSION.token || !SESSION.uid) SESSION = null;
+        const UID = SESSION ? SESSION.uid : 'guest';
+        function LK(n) { return 'wicked_' + UID + '_' + n; }
+        function authHeaders() {
+            const h = { 'Content-Type': 'application/json' };
+            if (SESSION && SESSION.token) h['Authorization'] = 'Bearer ' + SESSION.token;
+            return h;
+        }
+        function forceLogout() {
+            try { localStorage.removeItem('wicked_session'); } catch (e) {}
+            location.reload();
+        }
 
         // ---------- ЯЗЫКИ ИНТЕРФЕЙСА ----------
         const T = {
@@ -599,11 +1028,11 @@ HTML_PAGE = r"""
                 anim_on_desc: 'Сообщения появляются с анимацией, а ответ Викеда печатается на глазах.',
                 anim_off_desc: 'Просто «Викед думает...», а потом сразу готовый ответ.',
                 acc_title: 'Настройки аккаунта', name_label: 'Твоё имя (Викед будет так к тебе обращаться)', name_ph: 'Как тебя зовут?',
-                del_acc: 'Удалить аккаунт', del_acc_desc: 'Удалит все чаты, память и настройки.',
+                del_acc: 'Удалить аккаунт', del_acc_desc: 'Удалит аккаунт, все чаты, память и настройки.',
                 foot: 'Изменения вступят в силу только после нажатия ✓. Если выйти через ✖, они не сохранятся.',
                 app_lang: 'Язык приложения', app_lang_desc: 'Пока доступны русский и английский.',
                 bot_lang: 'Язык Викеда', bot_lang_desc: 'На этом языке Викед будет отвечать тебе.',
-                confirm_title: 'Подтвердите.', confirm_text: 'Все чаты, память и настройки будут удалены без возможности восстановления.',
+                confirm_title: 'Подтвердите.', confirm_text: 'Аккаунт, все чаты, память и настройки будут удалены без возможности восстановления.',
                 del_wait: 'Удалить всё ({n})', del_yes: 'Да, удалить всё',
                 welcome_title: 'Привет! Я Викед.', welcome_q: 'Как тебя зовут?', welcome_ph: 'Твоё имя', welcome_btn: 'Продолжить ✓',
                 to_first: 'К первому сообщению', new_chat: 'Новый чат', down: 'Вниз',
@@ -640,11 +1069,11 @@ HTML_PAGE = r"""
                 anim_on_desc: 'Messages appear with animation and the reply is typed out live.',
                 anim_off_desc: 'Just "Wicked is thinking...", then the finished reply at once.',
                 acc_title: 'Account settings', name_label: 'Your name (Wicked will call you that)', name_ph: "What's your name?",
-                del_acc: 'Delete account', del_acc_desc: 'Deletes all chats, memory and settings.',
+                del_acc: 'Delete account', del_acc_desc: 'Deletes the account, all chats, memory and settings.',
                 foot: "Changes take effect only after pressing ✓. If you exit with ✖, they won't be saved.",
                 app_lang: 'App language', app_lang_desc: 'Russian and English are available for now.',
                 bot_lang: "Wicked's language", bot_lang_desc: 'Wicked will reply to you in this language.',
-                confirm_title: 'Confirm.', confirm_text: 'All chats, memory and settings will be deleted permanently.',
+                confirm_title: 'Confirm.', confirm_text: 'The account, all chats, memory and settings will be deleted permanently.',
                 del_wait: 'Delete everything ({n})', del_yes: 'Yes, delete everything',
                 welcome_title: "Hi! I'm Wicked.", welcome_q: "What's your name?", welcome_ph: 'Your name', welcome_btn: 'Continue ✓',
                 to_first: 'To first message', new_chat: 'New chat', down: 'Down',
@@ -669,6 +1098,29 @@ HTML_PAGE = r"""
                 cont: '▶ Continue', stopped: 'Generation stopped.'
             }
         };
+        // Строки входа, регистрации и ответа
+        Object.assign(T.ru, {
+            a_login: 'Вход', a_register: 'Регистрация', a_email_ph: 'Электронная почта', a_pass_ph: 'Пароль (минимум 8 символов)',
+            a_nick_ph: 'Ник (так Викед будет к тебе обращаться)', a_about_ph: 'О себе (необязательно)',
+            a_send_code: 'Получить код на почту', a_confirm: 'Подтвердить', a_resend: 'Отправить код ещё раз', a_back: '← Назад',
+            a_code_info: 'Мы отправили 6-значный код на {e}. Введи его, чтобы подтвердить почту.',
+            a_code_dev: 'Отправка почты на сервере не настроена: код выведен в консоль сервера.',
+            a_bad_email: 'Введи корректную почту.', a_short_pass: 'Пароль должен быть не короче 8 символов.', a_need_nick: 'Введи ник.',
+            a_bad_code: 'Введи 6 цифр из письма.', a_sent_again: 'Код отправлен снова.',
+            a_logout: 'Выйти из аккаунта', a_logout_q: 'Выйти из аккаунта?', a_email_label: 'Почта: {e}',
+            reply: '↩ Ответить', you: 'Ты'
+        });
+        Object.assign(T.en, {
+            a_login: 'Log in', a_register: 'Sign up', a_email_ph: 'Email', a_pass_ph: 'Password (at least 8 characters)',
+            a_nick_ph: 'Nickname (how Wicked will call you)', a_about_ph: 'About me (optional)',
+            a_send_code: 'Send code to email', a_confirm: 'Confirm', a_resend: 'Send code again', a_back: '← Back',
+            a_code_info: 'We sent a 6-digit code to {e}. Enter it to confirm your email.',
+            a_code_dev: 'Email sending is not configured on the server: the code was printed to the server console.',
+            a_bad_email: 'Enter a valid email.', a_short_pass: 'Password must be at least 8 characters.', a_need_nick: 'Enter a nickname.',
+            a_bad_code: 'Enter the 6 digits from the email.', a_sent_again: 'Code sent again.',
+            a_logout: 'Log out', a_logout_q: 'Log out of your account?', a_email_label: 'Email: {e}',
+            reply: '↩ Reply', you: 'You'
+        });
         const BOT_LANGS = [
             ['ru', 'Русский'], ['en', 'English'], ['uk', 'Українська'], ['de', 'Deutsch'], ['es', 'Español'], ['fr', 'Français'],
             ['it', 'Italiano'], ['pt', 'Português'], ['tr', 'Türkçe'], ['zh', '中文'], ['ja', '日本語'], ['ko', '한국어'], ['ar', 'العربية']
@@ -686,12 +1138,13 @@ HTML_PAGE = r"""
             document.querySelectorAll('[data-i18n-html]').forEach(e => { e.innerHTML = t(e.dataset.i18nHtml); });
             document.querySelectorAll('[data-i18n-ph]').forEach(e => { e.placeholder = t(e.dataset.i18nPh); });
             document.querySelectorAll('[data-i18n-title]').forEach(e => { e.title = t(e.dataset.i18nTitle); });
+            if (typeof renderAuth === 'function') renderAuth();
         }
 
         // ---------- БАЗА ЧАТОВ ----------
         let db = { chats: [], activeId: null };
         try {
-            let saved = JSON.parse(localStorage.getItem('wicked_chats_v8'));
+            let saved = JSON.parse(localStorage.getItem(LK('chats_v8')));
             if (saved && Array.isArray(saved.chats)) { db = saved; }
         } catch (e) {}
         // Старые чаты не переименовываем автоматически
@@ -702,13 +1155,19 @@ HTML_PAGE = r"""
         let busy = false;
         let abortCtl = null;
         let typingCtl = null;
+        var selectedWrap = null;
+        function markSelected(w) {
+            if (selectedWrap) selectedWrap.classList.remove('selected');
+            selectedWrap = w || null;
+            if (selectedWrap) selectedWrap.classList.add('selected');
+        }
         const sendBtn = document.getElementById('send-btn');
         function setSendBtn() { sendBtn.classList.toggle('stopping', !!busy); }
         function fmtTime(ts) {
             return new Date(ts).toLocaleTimeString(curLang === 'en' ? 'en-US' : 'ru-RU', { hour: '2-digit', minute: '2-digit' });
         }
 
-        function saveDB() { localStorage.setItem('wicked_chats_v8', JSON.stringify(db)); }
+        function saveDB() { localStorage.setItem(LK('chats_v8'), JSON.stringify(db)); }
 
         function normMsg(m) {
             if (!m.variants) {
@@ -845,7 +1304,7 @@ HTML_PAGE = r"""
         }
         let settings = defaultSettings();
         try {
-            const s = JSON.parse(localStorage.getItem('wicked_settings'));
+            const s = JSON.parse(localStorage.getItem(LK('settings')));
             if (s && (s.theme === 'dark' || s.theme === 'light')) {
                 settings.theme = s.theme;
                 if (typeof s.name === 'string') settings.name = s.name;
@@ -870,7 +1329,7 @@ HTML_PAGE = r"""
         } catch (e) {}
         let draft = clone(settings);
 
-        function saveSettings() { localStorage.setItem('wicked_settings', JSON.stringify(settings)); }
+        function saveSettings() { localStorage.setItem(LK('settings'), JSON.stringify(settings)); }
 
         function hexToRgb(h) {
             h = h.replace('#', '');
@@ -1005,15 +1464,8 @@ HTML_PAGE = r"""
             renderAvatar(document.getElementById('avatar-sm'), settings.avatar, settings.name);
             document.getElementById('profile-name').textContent = settings.name || '';
         }
-        const avatarFile = document.getElementById('avatar-file');
-        const aboutShare = document.getElementById('about-share');
-        aboutShare.addEventListener('change', () => { draft.aboutShare = aboutShare.checked; });
-        function pickAvatar() { avatarFile.click(); }
-        function removeAvatar() { draft.avatar = ''; renderSettings(); }
-        avatarFile.addEventListener('change', () => {
-            const f = avatarFile.files && avatarFile.files[0];
-            avatarFile.value = '';
-            if (!f) return;
+        // Сжимает выбранное фото до квадрата 256x256 (для аватарки)
+        function readAvatarFile(f, cb) {
             const reader = new FileReader();
             reader.onload = () => {
                 const img = new Image();
@@ -1023,13 +1475,23 @@ HTML_PAGE = r"""
                     c.width = size; c.height = size;
                     const m = Math.min(img.width, img.height);
                     c.getContext('2d').drawImage(img, (img.width - m) / 2, (img.height - m) / 2, m, m, 0, 0, size, size);
-                    draft.avatar = c.toDataURL('image/jpeg', 0.85);
-                    renderSettings();
+                    cb(c.toDataURL('image/jpeg', 0.85));
                 };
                 img.onerror = () => showToast(t('bg_err'));
                 img.src = reader.result;
             };
             reader.readAsDataURL(f);
+        }
+        const avatarFile = document.getElementById('avatar-file');
+        const aboutShare = document.getElementById('about-share');
+        aboutShare.addEventListener('change', () => { draft.aboutShare = aboutShare.checked; });
+        function pickAvatar() { avatarFile.click(); }
+        function removeAvatar() { draft.avatar = ''; renderSettings(); }
+        avatarFile.addEventListener('change', () => {
+            const f = avatarFile.files && avatarFile.files[0];
+            avatarFile.value = '';
+            if (!f) return;
+            readAvatarFile(f, data => { draft.avatar = data; renderSettings(); });
         });
         function setShowTime(v) { draft.showTime = v; renderSettings(); }
         const pronSelect = document.getElementById('pron-select');
@@ -1076,6 +1538,7 @@ HTML_PAGE = r"""
             aboutInput.value = draft.about || '';
             aboutShare.checked = draft.aboutShare !== false;
             protoInput.value = draft.protocol || '';
+            document.getElementById('acc-email').textContent = SESSION ? t('a_email_label', { e: SESSION.email }) : '';
             renderSettings();
             settingsPage.classList.add('open');
         }
@@ -1109,9 +1572,11 @@ HTML_PAGE = r"""
                 return;
             }
             const nameChanged = nm !== settings.name || draft.lang !== settings.lang;
+            const profChanged = nm !== settings.name || draft.pronouns !== settings.pronouns || draft.about !== settings.about || draft.avatar !== settings.avatar;
             const timeChanged = draft.showTime !== settings.showTime;
             settings = clone(draft);
             try { saveSettings(); } catch (e) { showToast(t('bg_fail')); }
+            if (profChanged) syncProfile();
             updateBadge();
             applyTheme(settings);
             settingsPage.classList.remove('open');
@@ -1124,7 +1589,7 @@ HTML_PAGE = r"""
         applyLang(settings.lang);
         updateBadge();
 
-        // ---------- ПЕРВЫЙ ВХОД / ПРИВЕТСТВИЕ ----------
+        // ---------- ПРИВЕТСТВИЕ ----------
         function welcomeText() {
             return settings.name ? t('hello_n', { n: settings.name }) : t('hello');
         }
@@ -1135,26 +1600,9 @@ HTML_PAGE = r"""
             else if (chat.messages.length === 0) openChat(chat.id);
         }
 
-        function showWelcomeScreen() {
-            welcomeScreen.classList.add('open');
-            setTimeout(() => welcomeInput.focus(), 100);
-        }
-
-        function submitWelcome() {
-            const name = welcomeInput.value.trim();
-            if (!name) { showToast(t('enter_name')); return; }
-            settings.name = name;
-            saveSettings();
-            updateBadge();
-            draft = clone(settings);
-            welcomeScreen.classList.remove('open');
-            refreshWelcome();
-        }
-        welcomeInput.addEventListener('keypress', function (e) { if (e.key === 'Enter') { e.preventDefault(); submitWelcome(); } });
-
         // ---------- СВОЙ ФОН ----------
         let bgData = null;
-        try { bgData = localStorage.getItem('wicked_bg'); } catch (e) {}
+        try { bgData = localStorage.getItem(LK('bg')); } catch (e) {}
         const bgLayer = document.getElementById('bg-layer');
         const bgEditor = document.getElementById('bg-editor');
         const bgEdImg = document.getElementById('bg-ed-img');
@@ -1221,7 +1669,7 @@ HTML_PAGE = r"""
         function cancelBgEditor() { edData = null; bgEditor.classList.remove('open'); }
         function acceptBgEditor() {
             if (!edData) { cancelBgEditor(); return; }
-            try { localStorage.setItem('wicked_bg', edData); }
+            try { localStorage.setItem(LK('bg'), edData); }
             catch (e) { showToast(t('bg_fail')); return; }
             bgData = edData;
             settings.bg = { on: true, bright: parseInt(bgBright.value, 10), blur: parseInt(bgBlur.value, 10) };
@@ -1232,7 +1680,7 @@ HTML_PAGE = r"""
             showToast(t('bg_saved'));
         }
         function removeBg() {
-            try { localStorage.removeItem('wicked_bg'); } catch (e) {}
+            try { localStorage.removeItem(LK('bg')); } catch (e) {}
             bgData = null;
             settings.bg = { on: false, bright: 100, blur: 0 };
             draft.bg = clone(settings.bg);
@@ -1269,30 +1717,30 @@ HTML_PAGE = r"""
             clearInterval(deleteTimer);
             deletePage.classList.remove('open');
         }
-        function doDeleteAccount() {
+        async function doDeleteAccount() {
             if (deleteBtn.disabled) return;
             clearInterval(deleteTimer);
             deletePage.classList.remove('open');
             loaderPage.classList.add('open');
-            setTimeout(() => {
-                try {
-                    Object.keys(localStorage).filter(k => k.indexOf('wicked_') === 0).forEach(k => localStorage.removeItem(k));
-                } catch (e) {}
-                db = { chats: [], activeId: null };
-                settings = defaultSettings();
-                bgData = null;
-                applyBg();
-                draft = clone(settings);
-                applyTheme(settings);
-                applyLang(settings.lang);
-                updateBadge();
-                chatArea.innerHTML = '';
-                currentTitle.innerText = 'Викед';
-                settingsPage.classList.remove('open');
-                closeAllModals();
+            let ok = false;
+            try {
+                const r = await fetch('/api/delete', { method: 'POST', headers: authHeaders(), body: '{}' });
+                ok = r.ok || r.status === 401;
+            } catch (e) {}
+            if (!ok) {
                 loaderPage.classList.remove('open');
-                showWelcomeScreen();
-            }, 1800);
+                showToast(t('net_err'));
+                return;
+            }
+            try {
+                Object.keys(localStorage).filter(k => k.indexOf('wicked_' + UID + '_') === 0 || k === 'wicked_session').forEach(k => localStorage.removeItem(k));
+            } catch (e) {}
+            location.reload();
+        }
+        async function logout() {
+            if (!confirm(t('a_logout_q'))) return;
+            try { await fetch('/api/logout', { method: 'POST', headers: authHeaders(), body: '{}' }); } catch (e) {}
+            forceLogout();
         }
 
         // ---------- МЕНЮ И ОКНА ----------
@@ -1300,7 +1748,7 @@ HTML_PAGE = r"""
         (function () {
             let sx = 0, sy = 0, mode = null;
             function blocked() {
-                return ['settings-page', 'welcome-screen', 'delete-page', 'bg-editor', 'loader-page'].some(id => document.getElementById(id).classList.contains('open'));
+                return ['settings-page', 'auth-screen', 'delete-page', 'bg-editor', 'loader-page'].some(id => document.getElementById(id).classList.contains('open'));
             }
             document.addEventListener('touchstart', e => {
                 const tc = e.touches[0];
@@ -1351,6 +1799,7 @@ HTML_PAGE = r"""
             msgModal.classList.remove('open');
             overlay.classList.remove('open');
             activeMsgIndex = null;
+            markSelected(null);
         }
 
         function closeAllModals() {
@@ -1360,6 +1809,7 @@ HTML_PAGE = r"""
             overlay.classList.remove('open');
             activeModalChatId = null;
             activeMsgIndex = null;
+            markSelected(null);
         }
 
         // Долгое нажатие (800 мс на чатах, 600 мс на сообщениях)
@@ -1472,6 +1922,7 @@ HTML_PAGE = r"""
             if (!chat) return;
 
             if (typingCtl) { typingCtl.cancelled = true; typingCtl = null; busy = false; setSendBtn(); }
+            if (db.activeId !== id) clearReply();
             db.activeId = id;
             saveDB();
             currentTitle.innerText = chat.title;
@@ -1514,6 +1965,7 @@ HTML_PAGE = r"""
 
         function createNewChat() {
             db.activeId = null; saveDB();
+            clearReply();
             chatArea.innerHTML = '';
             currentTitle.innerText = 'Викед';
             showWelcomeCard();
@@ -1544,7 +1996,7 @@ HTML_PAGE = r"""
             try {
                 const r = await fetch('/title', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: authHeaders(),
                     body: JSON.stringify({ user: getText(u), bot: getText(b), bot_lang: settings.botLang })
                 });
                 const d = await r.json();
@@ -1565,10 +2017,36 @@ HTML_PAGE = r"""
             for (let i = 0; i < limit; i++) {
                 const m = chat.messages[i];
                 if (m.aborted) continue;
-                if (m.sender === 'user') text += 'Пользователь: ' + getText(m) + '\n';
-                else text += 'Викед: ' + getText(m) + '\n';
+                if (m.sender === 'user') {
+                    text += 'Пользователь: ' + (m.reply && m.reply.text ? '(в ответ на «' + m.reply.text.slice(0, 200) + '») ' : '') + getText(m) + '\n';
+                } else text += 'Викед: ' + getText(m) + '\n';
             }
             return text;
+        }
+
+        // ---------- ОТВЕТ НА СООБЩЕНИЕ ----------
+        let replyTo = null;
+        const replyBar = document.getElementById('reply-bar');
+        function whoLabel(w) { return w === 'bot' ? 'Викед' : t('you'); }
+        function showReplyBar() {
+            document.getElementById('reply-who').textContent = whoLabel(replyTo.who);
+            document.getElementById('reply-text').textContent = replyTo.text.replace(/\s+/g, ' ');
+            replyBar.style.display = 'flex';
+        }
+        function clearReply() {
+            replyTo = null;
+            replyBar.style.display = 'none';
+        }
+        function replyFromModal() {
+            const chat = activeChat();
+            if (!chat || activeMsgIndex === null) return;
+            const m = chat.messages[activeMsgIndex];
+            const txt = m ? stripBold(getText(m)).trim() : '';
+            if (!m || m.aborted || !txt) { closeMsgModal(); return; }
+            replyTo = { text: txt.slice(0, 500), who: m.sender };
+            closeMsgModal();
+            showReplyBar();
+            textInput.focus();
         }
 
         // ---------- ОТПРАВКА ----------
@@ -1595,7 +2073,9 @@ HTML_PAGE = r"""
 
             const currentChat = activeChat();
             const historyBefore = getChatHistoryText(currentChat);
-            const userMsg = { sender: 'user', text: text, variants: [text], currentVariant: 0, tails: [[]], ts: Date.now() };
+            const rp = replyTo ? { text: replyTo.text, who: replyTo.who } : null;
+            const userMsg = { sender: 'user', text: text, variants: [text], currentVariant: 0, tails: [[]], ts: Date.now(), reply: rp };
+            clearReply();
             currentChat.messages.push(userMsg);
             renderMessage(userMsg, currentChat.messages.length - 1, true);
             textInput.value = '';
@@ -1603,7 +2083,7 @@ HTML_PAGE = r"""
             currentChat.timestamp = Date.now();
             saveDB();
 
-            await generateBotResponse(currentChat, text, historyBefore);
+            await generateBotResponse(currentChat, text, historyBefore, rp ? rp.text : '');
         }
 
         function timeInfo() {
@@ -1614,30 +2094,32 @@ HTML_PAGE = r"""
             };
         }
 
-        async function askServer(promptText, historyText, signal) {
+        async function askServer(promptText, historyText, signal, replyText) {
             const t = timeInfo();
             const response = await fetch('/chat', {
                 method: 'POST',
                 signal: signal,
-                headers: { 'Content-Type': 'application/json' },
+                headers: authHeaders(),
                 body: JSON.stringify({
                     message: promptText,
                     time24: t.time24,
                     time12: t.time12,
-                    memory: localStorage.getItem('wicked_memory') || "Пока нет информации.",
+                    memory: localStorage.getItem(LK('memory')) || "Пока нет информации.",
                     history: historyText,
                     user_name: settings.name,
                     bot_lang: settings.botLang,
                     ui_lang: settings.lang,
                     pronouns: settings.pronouns,
                     about: settings.aboutShare ? settings.about : '',
-                    protocol: settings.protocol
+                    protocol: settings.protocol,
+                    reply_to: replyText || ''
                 })
             });
+            if (response.status === 401) { forceLogout(); throw new Error('auth'); }
             return await response.json();
         }
 
-        async function generateBotResponse(currentChat, promptText, historyText) {
+        async function generateBotResponse(currentChat, promptText, historyText, replyText) {
             busy = true;
             setSendBtn();
             abortCtl = new AbortController();
@@ -1649,7 +2131,7 @@ HTML_PAGE = r"""
 
             let ok = false;
             try {
-                const data = await askServer(promptText, historyText, abortCtl.signal);
+                const data = await askServer(promptText, historyText, abortCtl.signal, replyText);
                 if (wrapper.parentNode) wrapper.parentNode.removeChild(wrapper);
 
                 // Чат мог быть удалён, пока шёл запрос
@@ -1668,7 +2150,7 @@ HTML_PAGE = r"""
                     }
                     ok = data.status !== 'Ошибка';
                 }
-                if (data.new_memory) localStorage.setItem('wicked_memory', data.new_memory);
+                if (data.new_memory) localStorage.setItem(LK('memory'), data.new_memory);
             } catch (error) {
                 if (wrapper.parentNode) wrapper.parentNode.removeChild(wrapper);
                 if (error && error.name === 'AbortError') {
@@ -1724,10 +2206,11 @@ HTML_PAGE = r"""
                 for (let i = idx - 1; i >= 0; i--) { if (chat.messages[i].sender === 'user') { u = i; break; } }
                 if (u < 0) return;
                 const promptText = getText(chat.messages[u]);
+                const rt = (chat.messages[u].reply || {}).text || '';
                 chat.messages.splice(idx, 1);
                 saveDB();
                 openChat(db.activeId);
-                generateBotResponse(chat, promptText, getChatHistoryText(chat, u));
+                generateBotResponse(chat, promptText, getChatHistoryText(chat, u), rt);
                 return;
             }
             if (typeof msg.cut === 'number') {
@@ -1751,9 +2234,22 @@ HTML_PAGE = r"""
                 wrapper.appendChild(statusDiv);
             }
 
+            // Цитата «ответа» над сообщением
+            if (msg.reply && msg.reply.text) {
+                const q = document.createElement('div');
+                q.className = 'reply-quote';
+                const qb = document.createElement('b');
+                qb.textContent = whoLabel(msg.reply.who);
+                const qs = document.createElement('span');
+                qs.textContent = msg.reply.text;
+                q.appendChild(qb);
+                q.appendChild(qs);
+                wrapper.appendChild(q);
+            }
+
             const msgDiv = document.createElement('div');
             msgDiv.className = 'message';
-            attachLongPress(msgDiv, () => openMsgModal(msgIndex), null, 600);
+            attachLongPress(msgDiv, () => openMsgModal(msgIndex, wrapper), null, 600);
             wrapper.appendChild(msgDiv);
 
             if (settings.showTime && msg.ts) {
@@ -1880,17 +2376,19 @@ HTML_PAGE = r"""
             openChat(db.activeId);
         }
 
-        // Окно действий с сообщением
-        function openMsgModal(index) {
+        // Окно действий с сообщением (само сообщение подсвечивается)
+        function openMsgModal(index, wrap) {
             const chat = activeChat();
             if (!chat) return;
             const msg = chat.messages[index];
             if (!msg) return;
             activeMsgIndex = index;
+            markSelected(wrap);
             let snippet = stripBold(getText(msg));
             if (snippet.length > 40) snippet = snippet.substring(0, 40) + '...';
             document.getElementById('msg-modal-title').innerText = snippet;
             document.getElementById('msg-edit-btn').style.display = msg.sender === 'user' ? 'block' : 'none';
+            document.getElementById('msg-reply-btn').style.display = msg.aborted ? 'none' : 'block';
             msgModal.classList.add('open');
             overlay.classList.add('open');
         }
@@ -1923,7 +2421,7 @@ HTML_PAGE = r"""
             closeMsgModal();
             openChat(db.activeId);
             // ИИ отвечает на изменённое сообщение
-            await generateBotResponse(chat, nt, getChatHistoryText(chat, idx));
+            await generateBotResponse(chat, nt, getChatHistoryText(chat, idx), (msg.reply || {}).text || '');
         }
 
         function deleteMessage() {
@@ -1971,7 +2469,7 @@ HTML_PAGE = r"""
             element.innerHTML = '<span class="loading-dots"></span>';
 
             try {
-                const data = await askServer(userPrompt, getChatHistoryText(chat, userIdx), abortCtl.signal);
+                const data = await askServer(userPrompt, getChatHistoryText(chat, userIdx), abortCtl.signal, (chat.messages[userIdx].reply || {}).text || '');
 
                 const m = normMsg(chat.messages[msgIndex]);
                 m.variants.push(data.reply);
@@ -1980,7 +2478,7 @@ HTML_PAGE = r"""
                 delete m.cut;
                 saveDB();
 
-                if (data.new_memory) localStorage.setItem('wicked_memory', data.new_memory);
+                if (data.new_memory) localStorage.setItem(LK('memory'), data.new_memory);
                 abortCtl = null;
                 busy = false;
                 setSendBtn();
@@ -2042,9 +2540,160 @@ HTML_PAGE = r"""
             chatArea.scrollTop = chatArea.scrollHeight;
         }
 
+        // =====================================================
+        //                 ВХОД И РЕГИСТРАЦИЯ
+        // =====================================================
+        const authScreen = document.getElementById('auth-screen');
+        let authMode = 'login', authStep = 'form', authEmail = '', authDev = false, authAvatar = '', authBusy = false;
+        const $a = id => document.getElementById(id);
+
+        function setAuthErr(msg) { $a('auth-err').textContent = msg || ''; }
+        function renderAuthAvatar() { renderAvatar($a('auth-avatar'), authAvatar, $a('auth-nick').value); }
+        function renderAuth() {
+            if (!authScreen) return;
+            const form = authStep === 'form';
+            $a('tab-login').classList.toggle('active', authMode === 'login');
+            $a('tab-register').classList.toggle('active', authMode === 'register');
+            $a('auth-tabs').style.display = form ? 'flex' : 'none';
+            $a('auth-reg').style.display = (form && authMode === 'register') ? 'flex' : 'none';
+            $a('auth-main').style.display = form ? 'flex' : 'none';
+            $a('auth-codebox').style.display = form ? 'none' : 'flex';
+            $a('auth-resend').style.display = form ? 'none' : '';
+            $a('auth-back').style.display = form ? 'none' : '';
+            $a('auth-submit').textContent = form ? t('a_send_code') : t('a_confirm');
+            $a('auth-code-info').textContent = t('a_code_info', { e: authEmail });
+            const dn = $a('auth-dev-note');
+            dn.style.display = (!form && authDev) ? '' : 'none';
+            dn.textContent = t('a_code_dev');
+            $a('auth-pass').autocomplete = authMode === 'register' ? 'new-password' : 'current-password';
+            if (authMode === 'register') renderAuthAvatar();
+        }
+        function showAuth() { authScreen.classList.add('open'); setAuthMode('login'); }
+        function setAuthMode(m) { authMode = m; authStep = 'form'; setAuthErr(''); renderAuth(); }
+        function authBack() { authStep = 'form'; $a('auth-code').value = ''; setAuthErr(''); renderAuth(); }
+        function setAuthBusy(b) {
+            authBusy = b;
+            $a('auth-submit').disabled = b;
+            $a('auth-submit').style.opacity = b ? '0.6' : '1';
+        }
+        async function apiPost(url, body) {
+            body.lang = curLang;
+            try {
+                const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+                let d = {};
+                try { d = await r.json(); } catch (e) {}
+                return { ok: r.ok, status: r.status, data: d };
+            } catch (e) {
+                return { ok: false, status: 0, data: { error: t('net_err') } };
+            }
+        }
+        $a('auth-avatar-file').addEventListener('change', function () {
+            const f = this.files && this.files[0];
+            this.value = '';
+            if (!f) return;
+            readAvatarFile(f, data => { authAvatar = data; renderAuthAvatar(); });
+        });
+        $a('auth-nick').addEventListener('input', renderAuthAvatar);
+        ['auth-email', 'auth-pass', 'auth-code'].forEach(id => $a(id).addEventListener('keypress', e => { if (e.key === 'Enter') { e.preventDefault(); authSubmit(); } }));
+
+        async function authSubmit() {
+            if (authBusy) return;
+            setAuthErr('');
+            if (authStep === 'form') {
+                const email = $a('auth-email').value.trim().toLowerCase();
+                const pass = $a('auth-pass').value;
+                if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email)) return setAuthErr(t('a_bad_email'));
+                if (pass.length < 8) return setAuthErr(t('a_short_pass'));
+                const body = { email: email, password: pass };
+                if (authMode === 'register') {
+                    const nick = $a('auth-nick').value.trim();
+                    if (!nick) return setAuthErr(t('a_need_nick'));
+                    body.nick = nick;
+                    body.pronouns = $a('auth-gender').value;
+                    body.about = $a('auth-about').value.trim();
+                    body.avatar = authAvatar;
+                }
+                setAuthBusy(true);
+                const r = await apiPost(authMode === 'register' ? '/api/register/start' : '/api/login/start', body);
+                setAuthBusy(false);
+                if (!r.ok) return setAuthErr(r.data.error || t('net_err'));
+                authEmail = email;
+                authDev = !!r.data.dev;
+                authStep = 'code';
+                $a('auth-code').value = '';
+                renderAuth();
+                $a('auth-code').focus();
+            } else {
+                const code = $a('auth-code').value.trim();
+                if (!/^\d{6}$/.test(code)) return setAuthErr(t('a_bad_code'));
+                setAuthBusy(true);
+                const r = await apiPost('/api/verify', { email: authEmail, code: code });
+                setAuthBusy(false);
+                if (!r.ok) return setAuthErr(r.data.error || t('net_err'));
+                finishAuth(r.data);
+            }
+        }
+        async function authResend() {
+            if (authBusy) return;
+            setAuthErr('');
+            setAuthBusy(true);
+            const r = await apiPost('/api/resend', { email: authEmail });
+            setAuthBusy(false);
+            if (!r.ok) return setAuthErr(r.data.error || t('net_err'));
+            showToast(t('a_sent_again'));
+        }
+        function finishAuth(d) {
+            const uid = d.uid, p = d.profile || {};
+            try {
+                // Однократный перенос старых данных (до появления аккаунтов) в первый вошедший аккаунт
+                if (!localStorage.getItem('wicked_migrated')) {
+                    [['chats_v8', 'wicked_chats_v8'], ['settings', 'wicked_settings'], ['memory', 'wicked_memory'], ['bg', 'wicked_bg']].forEach(pair => {
+                        const old = localStorage.getItem(pair[1]);
+                        const nk = 'wicked_' + uid + '_' + pair[0];
+                        if (old !== null && localStorage.getItem(nk) === null) localStorage.setItem(nk, old);
+                    });
+                    localStorage.setItem('wicked_migrated', '1');
+                }
+                const key = 'wicked_' + uid + '_settings';
+                let s = {};
+                try { s = JSON.parse(localStorage.getItem(key)) || {}; } catch (e) {}
+                if (s.theme !== 'dark' && s.theme !== 'light') s.theme = 'dark';
+                s.name = p.nick || ''; s.pronouns = p.pronouns || ''; s.about = p.about || ''; s.avatar = p.avatar || '';
+                localStorage.setItem(key, JSON.stringify(s));
+                localStorage.setItem('wicked_session', JSON.stringify({ token: d.token, uid: uid, email: d.email }));
+            } catch (e) {}
+            location.reload();
+        }
+
+        // Профиль хранится на сервере: ник, пол, описание, аватарка
+        async function syncProfile() {
+            try {
+                const r = await fetch('/api/profile', {
+                    method: 'POST', headers: authHeaders(),
+                    body: JSON.stringify({ nick: settings.name, pronouns: settings.pronouns, about: settings.about, avatar: settings.avatar, lang: curLang })
+                });
+                if (r.status === 401) forceLogout();
+            } catch (e) {}
+        }
+        async function refreshProfile() {
+            try {
+                const r = await fetch('/api/me', { headers: authHeaders() });
+                if (r.status === 401) { forceLogout(); return; }
+                const d = await r.json();
+                const p = d.profile;
+                if (!p) return;
+                const changed = p.nick !== settings.name;
+                settings.name = p.nick; settings.pronouns = p.pronouns || ''; settings.about = p.about || ''; settings.avatar = p.avatar || '';
+                saveSettings();
+                draft = clone(settings);
+                updateBadge();
+                if (changed) refreshWelcome();
+            } catch (e) {}
+        }
+
         // При каждом запуске открывается новый пустой чат, а прошлые остаются в меню чатов
         createNewChat();
-        if (!settings.name) showWelcomeScreen();
+        if (!SESSION) showAuth(); else refreshProfile();
     </script>
 </body>
 </html>
@@ -2063,6 +2712,8 @@ def health():
 
 @app.route('/title', methods=['POST'])
 def make_title():
+    if not auth_user():
+        return jsonify({"error": "auth"}), 401
     data = request.get_json(force=True)
     user_text = (data.get('user') or '')[:600]
     bot_text = (data.get('bot') or '')[:600]
@@ -2080,17 +2731,22 @@ def make_title():
 
 @app.route('/chat', methods=['POST'])
 def chat():
+    account = auth_user()
+    if not account:
+        return jsonify({"error": "auth"}), 401
     data = request.get_json(force=True)
     user_message = data.get('message', '')
     time24 = data.get('time24', 'Неизвестно')
     time12 = data.get('time12', 'Неизвестно')
     memory = data.get('memory', 'Пока нет информации.')
     chat_history_text = data.get('history', '') or ''
-    user_name = (data.get('user_name') or '').strip()[:30]
+    # Ник и пол берём из аккаунта на сервере
+    user_name = (account.get('nick') or data.get('user_name') or '').strip()[:30]
     bot_lang = data.get('bot_lang') or 'ru'
-    pronouns = data.get('pronouns') or ''
+    pronouns = account.get('pronouns', '') or ''
     about = (data.get('about') or '').strip()[:300]
     protocol = (data.get('protocol') or '').strip()[:1500]
+    reply_to = (data.get('reply_to') or '').strip()[:600]
     lang_name = LANGS.get(bot_lang, 'русский')
     M = MSG.get(data.get('ui_lang'), MSG['ru'])
 
@@ -2119,6 +2775,9 @@ def chat():
         extra_lines += "\n\n15. Пользователь предпочитает нейтральные местоимения (они/их). Избегай указания рода, используй нейтральные формулировки."
     if about:
         extra_lines += "\n\n16. Пользователь о себе (учитывай это): " + about
+    if reply_to:
+        extra_lines += ("\n\n17. Пользователь отправил это сообщение как ОТВЕТ на конкретную реплику из диалога (как функция «ответить» в мессенджере). "
+                        "Он выделил именно этот фрагмент, поэтому сосредоточь ответ на нём и учитывай его смысл:\n«" + reply_to + "»")
     if protocol:
         extra_lines += ("\n\n14. ПРОТОКОЛ ХАРАКТЕРА, который задал пользователь. Строки с «—» описывают характер, тон и поведение Викеда. "
                         "Следуй им в каждом ответе:\n" + protocol)
