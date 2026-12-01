@@ -1131,6 +1131,7 @@ HTML_PAGE = r"""
             if (vars) for (const x in vars) v = v.replace('{' + x + '}', vars[x]);
             return v;
         }
+        var authReady = false;
         function applyLang(l) {
             curLang = T[l] ? l : 'ru';
             document.documentElement.lang = curLang;
@@ -1138,7 +1139,7 @@ HTML_PAGE = r"""
             document.querySelectorAll('[data-i18n-html]').forEach(e => { e.innerHTML = t(e.dataset.i18nHtml); });
             document.querySelectorAll('[data-i18n-ph]').forEach(e => { e.placeholder = t(e.dataset.i18nPh); });
             document.querySelectorAll('[data-i18n-title]').forEach(e => { e.title = t(e.dataset.i18nTitle); });
-            if (typeof renderAuth === 'function') renderAuth();
+            if (authReady) renderAuth();
         }
 
         // ---------- БАЗА ЧАТОВ ----------
@@ -2550,7 +2551,6 @@ HTML_PAGE = r"""
         function setAuthErr(msg) { $a('auth-err').textContent = msg || ''; }
         function renderAuthAvatar() { renderAvatar($a('auth-avatar'), authAvatar, $a('auth-nick').value); }
         function renderAuth() {
-            if (!authScreen) return;
             const form = authStep === 'form';
             $a('tab-login').classList.toggle('active', authMode === 'login');
             $a('tab-register').classList.toggle('active', authMode === 'register');
@@ -2692,6 +2692,7 @@ HTML_PAGE = r"""
         }
 
         // При каждом запуске открывается новый пустой чат, а прошлые остаются в меню чатов
+        authReady = true;
         createNewChat();
         if (!SESSION) showAuth(); else refreshProfile();
     </script>
