@@ -9,7 +9,7 @@ import os
 app = Flask(__name__)
 
 # ВСТАВЬТЕ СВОЙ КЛЮЧ СЮДА (или задайте переменную окружения GROQ_API_KEY)
-API_KEY = os.environ.get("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", "")
+API_KEY = os.environ.get("GROQ_API_KEY", "")
 API_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODEL = "openai/gpt-oss-120b"
 SMALL_MODEL = "llama-3.1-8b-instant"  # лёгкая модель для памяти и названий: экономит лимит основной
