@@ -33,6 +33,12 @@ SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASS = os.environ.get("SMTP_PASS", "")
 SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER)
+# Вариант без SMTP: отправка через HTTP-API Brevo (работает там, где SMTP-порты закрыты)
+BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "")
+BREVO_SENDER = os.environ.get("BREVO_SENDER", "")  # почта-отправитель, подтверждённая в Brevo
+
+# Вариант через Firebase Authentication: письмо со ссылкой подтверждения (нужен только Web API key проекта)
+FIREBASE_API_KEY = os.environ.get("FIREBASE_API_KEY", "")
 
 CODE_TTL = 600          # код живёт 10 минут
 RESEND_COOLDOWN = 30    # повторная отправка не чаще раза в 30 секунд
@@ -157,7 +163,22 @@ class MailboxMissing(Exception):
 
 
 def smtp_configured():
-    return bool(SMTP_HOST and SMTP_USER and SMTP_PASS)
+    return bool((SMTP_HOST and SMTP_USER and SMTP_PASS) or (BREVO_API_KEY and BREVO_SENDER))
+
+
+def send_via_brevo(email, code, lang):
+    if lang == "en":
+        subject, text = "Wicked: confirmation code", f"Your confirmation code: {code}\nIt is valid for 10 minutes."
+    else:
+        subject, text = "Викед: код подтверждения", f"Твой код подтверждения: {code}\nОн действует 10 минут. Если это был не ты, просто проигнорируй письмо."
+    payload = json.dumps({"sender": {"name": "Викед", "email": BREVO_SENDER}, "to": [{"email": email}],
+                          "subject": subject, "textContent": text}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request("https://api.brevo.com/v3/smtp/email", data=payload, headers={
+        "api-key": BREVO_API_KEY, "Content-Type": "application/json", "accept": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=15).read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("Brevo HTTP %s: %s" % (e.code, e.read().decode("utf-8", errors="ignore")[:300]))
 
 
 def send_code(email, code, lang):
@@ -165,6 +186,9 @@ def send_code(email, code, lang):
     if not smtp_configured():
         print(f"[DEV] Код подтверждения для {email}: {code}", flush=True)
         return "dev"
+    if BREVO_API_KEY and BREVO_SENDER:
+        send_via_brevo(email, code, lang)
+        return "sent"
     msg = EmailMessage()
     if lang == "en":
         msg["Subject"] = "Wicked: confirmation code"
@@ -219,6 +243,112 @@ def start_flow(data, email, purpose, extra):
     return jsonify({"ok": True, "dev": mode == "dev"})
 
 
+# ---------- Firebase Authentication (REST) ----------
+class FirebaseError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code or "UNKNOWN"
+
+
+def fb_enabled():
+    return bool(FIREBASE_API_KEY)
+
+
+def fb_call(endpoint, payload):
+    url = "https://identitytoolkit.googleapis.com/v1/" + endpoint + "?key=" + urllib.parse.quote(FIREBASE_API_KEY)
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode("utf-8"))["error"]["message"]
+        except Exception:
+            msg = "UNKNOWN"
+        raise FirebaseError(msg)
+
+
+def fb_verified(id_token):
+    info = fb_call("accounts:lookup", {"idToken": id_token})
+    return bool(info.get("users") and info["users"][0].get("emailVerified"))
+
+
+def fb_send_verification(email, password):
+    """Создаёт пользователя в Firebase и шлёт письмо со ссылкой. True, если почта уже подтверждена."""
+    try:
+        r = fb_call("accounts:signUp", {"email": email, "password": password, "returnSecureToken": True})
+    except FirebaseError as e:
+        if not e.code.startswith("EMAIL_EXISTS"):
+            raise
+        r = fb_call("accounts:signInWithPassword", {"email": email, "password": password, "returnSecureToken": True})
+    if fb_verified(r["idToken"]):
+        return True
+    fb_call("accounts:sendOobCode", {"requestType": "VERIFY_EMAIL", "idToken": r["idToken"]})
+    return False
+
+
+def fb_is_verified(email, password):
+    r = fb_call("accounts:signInWithPassword", {"email": email, "password": password, "returnSecureToken": True})
+    return fb_verified(r["idToken"])
+
+
+def fb_fail(data, e):
+    c = e.code
+    if c.startswith("INVALID_EMAIL"):
+        return fail(data, "Введи корректную почту.", "Enter a valid email.")
+    if c.startswith("WEAK_PASSWORD"):
+        return fail(data, "Пароль слишком простой (от 8 символов).", "Password is too weak (8+ characters).")
+    if c.startswith("TOO_MANY_ATTEMPTS"):
+        return fail(data, "Слишком много попыток. Подожди немного.", "Too many attempts. Wait a bit.", 429)
+    if c.startswith(("EMAIL_EXISTS", "INVALID_LOGIN_CREDENTIALS", "INVALID_PASSWORD", "EMAIL_NOT_FOUND")):
+        return fail(data, "Эта почта уже занята с другим паролем. Используй другую почту.", "This email is already used with another password. Use another email.", 409)
+    print("Firebase error:", c, flush=True)
+    return fail(data, "Не удалось отправить письмо. Попробуй позже.", "Couldn't send the email. Try again later.", 500)
+
+
+def issue_session(email):
+    now = time.time()
+    with DB_LOCK:
+        db = load_db()
+        user = db["users"].get(email)
+        if not user:
+            return jsonify({"error": "auth"}), 404
+        user["verified"] = True
+        token = secrets.token_urlsafe(32)
+        db["sessions"][sha(token)] = {"email": email, "ts": now}
+        save_db(db)
+    return jsonify({"token": token, "uid": user["uid"], "email": email, "profile": profile_of(user)})
+
+
+def fb_verify(data):
+    email = (data.get("email") or "").strip().lower()
+    password = data.get("password") or ""
+    with DB_LOCK:
+        user = load_db()["users"].get(email)
+    if not user or not check_pw(password, user["pw"]):
+        return fail(data, "Неверные данные. Начни заново.", "Wrong data. Start over.", 400)
+    try:
+        ok = fb_is_verified(email, password)
+    except FirebaseError as e:
+        return fb_fail(data, e)
+    if not ok:
+        return fail(data, "Почта ещё не подтверждена. Открой письмо и нажми на ссылку (проверь «Спам»).", "Email is not verified yet. Open the email and click the link (check Spam).", 400)
+    return issue_session(email)
+
+
+def fb_resend(data):
+    email = (data.get("email") or "").strip().lower()
+    password = data.get("password") or ""
+    with DB_LOCK:
+        user = load_db()["users"].get(email)
+    if not user or not check_pw(password, user["pw"]):
+        return fail(data, "Сначала начни вход или регистрацию заново.", "Please start over.", 400)
+    try:
+        fb_send_verification(email, password)
+    except FirebaseError as e:
+        return fb_fail(data, e)
+    return jsonify({"ok": True})
+
+
 @app.route('/api/register/start', methods=['POST'])
 def api_register_start():
     data = request.get_json(force=True, silent=True) or {}
@@ -241,9 +371,25 @@ def api_register_start():
     if not (isinstance(avatar, str) and avatar.startswith("data:image/") and len(avatar) < 250000):
         avatar = ""
     with DB_LOCK:
-        exists = email in load_db()["users"]
+        u0 = load_db()["users"].get(email)
+        exists = bool(u0 and u0.get("verified", True))
     if exists:
         return fail(data, "Аккаунт с этой почтой уже существует. Нажми «Вход».", "An account with this email already exists. Use «Log in».", 409)
+    if fb_enabled():
+        try:
+            already = fb_send_verification(email, password)
+        except FirebaseError as e:
+            return fb_fail(data, e)
+        with DB_LOCK:
+            db = load_db()
+            old = db["users"].get(email) or {}
+            db["users"][email] = {"uid": old.get("uid") or secrets.token_hex(6), "email": email, "pw": hash_pw(password),
+                                  "nick": nick, "pronouns": pronouns, "about": about, "avatar": avatar,
+                                  "created": time.time(), "verified": False}
+            save_db(db)
+        if already:
+            return issue_session(email)
+        return jsonify({"ok": True, "mode": "link"})
     extra = {"pw": hash_pw(password), "nick": nick, "pronouns": pronouns, "about": about, "avatar": avatar}
     return start_flow(data, email, "register", extra)
 
@@ -268,12 +414,22 @@ def api_login_start():
         FAILS[email] = [c, now + 600]
         return fail(data, "Неверный пароль.", "Wrong password.", 401)
     FAILS.pop(email, None)
+    if fb_enabled():
+        if user.get("verified", True):
+            return issue_session(email)
+        try:
+            fb_send_verification(email, password)
+        except FirebaseError as e:
+            return fb_fail(data, e)
+        return jsonify({"ok": True, "mode": "link"})
     return start_flow(data, email, "login", None)
 
 
 @app.route('/api/resend', methods=['POST'])
 def api_resend():
     data = request.get_json(force=True, silent=True) or {}
+    if fb_enabled():
+        return fb_resend(data)
     email = (data.get("email") or "").strip().lower()
     with PENDING_LOCK:
         p = PENDING.get(email)
@@ -286,6 +442,8 @@ def api_resend():
 @app.route('/api/verify', methods=['POST'])
 def api_verify():
     data = request.get_json(force=True, silent=True) or {}
+    if fb_enabled():
+        return fb_verify(data)
     email = (data.get("email") or "").strip().lower()
     code = (data.get("code") or "").strip()
     now = time.time()
@@ -1102,24 +1260,28 @@ HTML_PAGE = r"""
         Object.assign(T.ru, {
             a_login: 'Вход', a_register: 'Регистрация', a_email_ph: 'Электронная почта', a_pass_ph: 'Пароль (минимум 8 символов)',
             a_nick_ph: 'Ник (так Викед будет к тебе обращаться)', a_about_ph: 'О себе (необязательно)',
-            a_send_code: 'Получить код на почту', a_confirm: 'Подтвердить', a_resend: 'Отправить код ещё раз', a_back: '← Назад',
+            a_send_code: 'Продолжить', a_confirm: 'Подтвердить', a_resend: 'Отправить код ещё раз', a_back: '← Назад',
             a_code_info: 'Мы отправили 6-значный код на {e}. Введи его, чтобы подтвердить почту.',
             a_code_dev: 'Отправка почты на сервере не настроена: код выведен в консоль сервера.',
             a_bad_email: 'Введи корректную почту.', a_short_pass: 'Пароль должен быть не короче 8 символов.', a_need_nick: 'Введи ник.',
             a_bad_code: 'Введи 6 цифр из письма.', a_sent_again: 'Код отправлен снова.',
             a_logout: 'Выйти из аккаунта', a_logout_q: 'Выйти из аккаунта?', a_email_label: 'Почта: {e}',
-            reply: '↩ Ответить', you: 'Ты'
+            reply: '↩ Ответить', you: 'Ты',
+            a_link_info: 'Мы отправили письмо на {e}. Открой его, нажми на ссылку подтверждения (проверь «Спам»), потом вернись и нажми кнопку ниже.',
+            a_verified_btn: 'Я подтвердил почту'
         });
         Object.assign(T.en, {
             a_login: 'Log in', a_register: 'Sign up', a_email_ph: 'Email', a_pass_ph: 'Password (at least 8 characters)',
             a_nick_ph: 'Nickname (how Wicked will call you)', a_about_ph: 'About me (optional)',
-            a_send_code: 'Send code to email', a_confirm: 'Confirm', a_resend: 'Send code again', a_back: '← Back',
+            a_send_code: 'Continue', a_confirm: 'Confirm', a_resend: 'Send code again', a_back: '← Back',
             a_code_info: 'We sent a 6-digit code to {e}. Enter it to confirm your email.',
             a_code_dev: 'Email sending is not configured on the server: the code was printed to the server console.',
             a_bad_email: 'Enter a valid email.', a_short_pass: 'Password must be at least 8 characters.', a_need_nick: 'Enter a nickname.',
             a_bad_code: 'Enter the 6 digits from the email.', a_sent_again: 'Code sent again.',
             a_logout: 'Log out', a_logout_q: 'Log out of your account?', a_email_label: 'Email: {e}',
-            reply: '↩ Reply', you: 'You'
+            reply: '↩ Reply', you: 'You',
+            a_link_info: 'We sent an email to {e}. Open it, click the verification link (check Spam), then come back and press the button below.',
+            a_verified_btn: 'I verified my email'
         });
         const BOT_LANGS = [
             ['ru', 'Русский'], ['en', 'English'], ['uk', 'Українська'], ['de', 'Deutsch'], ['es', 'Español'], ['fr', 'Français'],
@@ -2545,7 +2707,7 @@ HTML_PAGE = r"""
         //                 ВХОД И РЕГИСТРАЦИЯ
         // =====================================================
         const authScreen = document.getElementById('auth-screen');
-        let authMode = 'login', authStep = 'form', authEmail = '', authDev = false, authAvatar = '', authBusy = false;
+        let authMode = 'login', authStep = 'form', authEmail = '', authDev = false, authAvatar = '', authBusy = false, authLink = false, authPass = '';
         const $a = id => document.getElementById(id);
 
         function setAuthErr(msg) { $a('auth-err').textContent = msg || ''; }
@@ -2560,10 +2722,11 @@ HTML_PAGE = r"""
             $a('auth-codebox').style.display = form ? 'none' : 'flex';
             $a('auth-resend').style.display = form ? 'none' : '';
             $a('auth-back').style.display = form ? 'none' : '';
-            $a('auth-submit').textContent = form ? t('a_send_code') : t('a_confirm');
-            $a('auth-code-info').textContent = t('a_code_info', { e: authEmail });
+            $a('auth-submit').textContent = form ? t('a_send_code') : (authLink ? t('a_verified_btn') : t('a_confirm'));
+            $a('auth-code').style.display = authLink ? 'none' : '';
+            $a('auth-code-info').textContent = t(authLink ? 'a_link_info' : 'a_code_info', { e: authEmail });
             const dn = $a('auth-dev-note');
-            dn.style.display = (!form && authDev) ? '' : 'none';
+            dn.style.display = (!form && authDev && !authLink) ? '' : 'none';
             dn.textContent = t('a_code_dev');
             $a('auth-pass').autocomplete = authMode === 'register' ? 'new-password' : 'current-password';
             if (authMode === 'register') renderAuthAvatar();
@@ -2618,6 +2781,8 @@ HTML_PAGE = r"""
                 setAuthBusy(false);
                 if (!r.ok) return setAuthErr(r.data.error || t('net_err'));
                 authEmail = email;
+                if (r.data.token) return finishAuth(r.data);
+                authLink = r.data.mode === 'link'; authPass = pass;
                 authDev = !!r.data.dev;
                 authStep = 'code';
                 $a('auth-code').value = '';
@@ -2625,9 +2790,9 @@ HTML_PAGE = r"""
                 $a('auth-code').focus();
             } else {
                 const code = $a('auth-code').value.trim();
-                if (!/^\d{6}$/.test(code)) return setAuthErr(t('a_bad_code'));
+                if (!authLink && !/^\d{6}$/.test(code)) return setAuthErr(t('a_bad_code'));
                 setAuthBusy(true);
-                const r = await apiPost('/api/verify', { email: authEmail, code: code });
+                const r = await apiPost('/api/verify', { email: authEmail, code: code, password: authPass });
                 setAuthBusy(false);
                 if (!r.ok) return setAuthErr(r.data.error || t('net_err'));
                 finishAuth(r.data);
@@ -2637,7 +2802,7 @@ HTML_PAGE = r"""
             if (authBusy) return;
             setAuthErr('');
             setAuthBusy(true);
-            const r = await apiPost('/api/resend', { email: authEmail });
+            const r = await apiPost('/api/resend', { email: authEmail, password: authPass });
             setAuthBusy(false);
             if (!r.ok) return setAuthErr(r.data.error || t('net_err'));
             showToast(t('a_sent_again'));
