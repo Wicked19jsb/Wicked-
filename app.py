@@ -472,6 +472,8 @@ def api_register_start():
         return fail(data, "Введи корректную почту.", "Enter a valid email.")
     if not domain_exists(email.split("@", 1)[1]):
         return fail(data, "Такой почты не существует.", "This email address does not exist.")
+    if not re.fullmatch(r"[\x21-\x7E]{8,100}", password):
+        return fail(data, "Пароль только латиницей (буквы, цифры, символы), без пробелов, от 8 символов.", "Password: Latin letters, digits and symbols only, no spaces, 8+ characters.")
     if len(password) < 8 or len(password) > 100:
         return fail(data, "Пароль должен быть от 8 символов.", "Password must be at least 8 characters.")
     if not nick:
@@ -978,7 +980,7 @@ HTML_PAGE = r"""
         /* ---------- Глаз пароля, блокировка, редактор и просмотр фото ---------- */
         .pass-wrap { position: relative; width: 100%; }
         .pass-wrap .text-field { padding-right: 48px; }
-        .eye { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); cursor: pointer; font-size: 20px; padding: 4px; user-select: none; -webkit-user-select: none; }
+        .eye { color: var(--text); display: flex; position: absolute; right: 10px; top: 50%; transform: translateY(-50%); cursor: pointer; font-size: 20px; padding: 4px; user-select: none; -webkit-user-select: none; }
         #lock-screen { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: var(--bg); color: var(--text); z-index: 97; display: none; overflow-y: auto; padding: 20px; }
         #lock-screen.open { display: flex; }
         #avatar-editor { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: var(--bg); color: var(--text); z-index: 92; display: none; flex-direction: column; }
@@ -1166,8 +1168,8 @@ HTML_PAGE = r"""
                         <div class="sp-card">
                             <div class="section-title" data-i18n="lock_set_title">Код-пароль приложения</div>
                             <div class="opt-desc" data-i18n="lock_desc">Если задать код, приложение будет просить его при каждом открытии. Это защита от посторонних глаз на этом устройстве.</div>
-                            <div class="pass-wrap" id="lock-cur-wrap" style="display:none;"><input type="password" id="lock-cur" class="text-field" placeholder="Текущий код" data-i18n-ph="lock_cur" autocomplete="off"><span class="eye" onclick="togglePass('lock-cur', this)">👁</span></div>
-                            <div class="pass-wrap"><input type="password" id="lock-new" class="text-field" placeholder="Новый код (от 4 символов)" data-i18n-ph="lock_new" autocomplete="off"><span class="eye" onclick="togglePass('lock-new', this)">👁</span></div>
+                            <div class="pass-wrap" id="lock-cur-wrap" style="display:none;"><input type="password" id="lock-cur" class="text-field" inputmode="numeric" maxlength="12" placeholder="Текущий код" data-i18n-ph="lock_cur" autocomplete="off"><span class="eye" onclick="togglePass('lock-cur', this)"></span></div>
+                            <div class="pass-wrap"><input type="password" id="lock-new" class="text-field" inputmode="numeric" maxlength="12" placeholder="Новый код (от 4 символов)" data-i18n-ph="lock_new" autocomplete="off"><span class="eye" onclick="togglePass('lock-new', this)"></span></div>
                             <button class="opt-btn" style="flex:none;" onclick="setLockCode()" data-i18n="lock_set_btn">Установить код</button>
                             <button class="opt-btn btn-red" id="lock-rm-btn" style="flex:none; display:none;" onclick="removeLockCode()" data-i18n="lock_remove_btn">Убрать код</button>
                         </div>
@@ -1213,7 +1215,7 @@ HTML_PAGE = r"""
         <div class="confirm-title" data-i18n="confirm_title">Подтвердите.</div>
         <div class="confirm-text" data-i18n="confirm_text">Все чаты, память и настройки будут удалены без возможности восстановления.</div>
         <div class="confirm-box">
-            <div class="pass-wrap"><input type="password" id="delete-pass" class="text-field" placeholder="Пароль от аккаунта" data-i18n-ph="del_pass_ph" autocomplete="off"><span class="eye" onclick="togglePass('delete-pass', this)">👁</span></div>
+            <div class="pass-wrap"><input type="password" id="delete-pass" class="text-field" placeholder="Пароль от аккаунта" data-i18n-ph="del_pass_ph" autocomplete="off"><span class="eye" onclick="togglePass('delete-pass', this)"></span></div>
             <button class="danger-btn" id="delete-confirm-btn" disabled onclick="doDeleteAccount()"></button>
             <button class="opt-btn" style="flex:none;" onclick="closeDeleteConfirm()" data-i18n="cancel">Отмена</button>
         </div>
@@ -1269,8 +1271,9 @@ HTML_PAGE = r"""
             </div>
 
             <div id="auth-main" style="display:flex; flex-direction:column; gap:12px;">
+                <div class="auth-info" id="auth-pass-info" style="display:none;"></div>
                 <input type="email" id="auth-email" class="text-field" placeholder="Email" data-i18n-ph="a_email_ph" autocomplete="email" autocapitalize="none">
-                <div class="pass-wrap"><input type="password" id="auth-pass" class="text-field" placeholder="Пароль" data-i18n-ph="a_pass_ph" autocomplete="current-password"><span class="eye" onclick="togglePass('auth-pass', this)">👁</span></div>
+                <div class="pass-wrap" id="auth-pass-wrap"><input type="password" id="auth-pass" class="text-field" placeholder="Пароль" data-i18n-ph="a_pass_ph" autocomplete="current-password"><span class="eye" onclick="togglePass('auth-pass', this)"></span></div>
             </div>
 
             <div id="auth-codebox" style="display:none; flex-direction:column; gap:12px;">
@@ -1279,8 +1282,8 @@ HTML_PAGE = r"""
                 <input type="text" id="auth-code" class="text-field" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code" style="text-align:center; letter-spacing:6px; font-size:22px;">
             </div>
 
-            <label class="check-row"><input type="checkbox" id="auth-acc1"><span data-i18n="a_accept1">Я принимаю, что создательница приложения НЕ несёт ответственности за последствия использования приложения и за всё, что пишет ИИ.</span></label>
-            <label class="check-row"><input type="checkbox" id="auth-acc2"><span data-i18n="a_accept2">Мне исполнилось 18 лет, я понимаю, что Викед — ИИ и всё, что он пишет, вымышлено.</span></label>
+            <label class="check-row auth-acc"><input type="checkbox" id="auth-acc1"><span data-i18n="a_accept1">Я принимаю, что создательница приложения НЕ несёт ответственности за последствия использования приложения и за всё, что пишет ИИ.</span></label>
+            <label class="check-row auth-acc"><input type="checkbox" id="auth-acc2"><span data-i18n="a_accept2">Мне исполнилось 18 лет, я понимаю, что Викед — ИИ и всё, что он пишет, вымышлено.</span></label>
             <div class="auth-err" id="auth-err"></div>
             <button class="opt-btn active" id="auth-submit" style="flex:none;" onclick="authSubmit()"></button>
             <button class="opt-btn" id="auth-resend" style="flex:none; display:none;" onclick="authResend()" data-i18n="a_resend">Отправить код ещё раз</button>
@@ -1293,7 +1296,7 @@ HTML_PAGE = r"""
         <div class="auth-card">
             <div class="welcome-title" data-i18n="lock_title">Приложение заблокировано</div>
             <div id="lock-main" style="display:flex; flex-direction:column; gap:12px;">
-                <div class="pass-wrap"><input type="password" id="lock-input" class="text-field" placeholder="Введи код-пароль" data-i18n-ph="lock_enter" autocomplete="off"><span class="eye" onclick="togglePass('lock-input', this)">👁</span></div>
+                <div class="pass-wrap"><input type="password" id="lock-input" class="text-field" inputmode="numeric" maxlength="12" placeholder="Введи код-пароль" data-i18n-ph="lock_enter" autocomplete="off"><span class="eye" onclick="togglePass('lock-input', this)"></span></div>
                 <div class="auth-err" id="lock-err"></div>
                 <button class="opt-btn active" style="flex:none;" onclick="tryUnlock()" data-i18n="lock_unlock">Разблокировать</button>
                 <button class="opt-btn" style="flex:none;" onclick="lockForgot(true)" data-i18n="lock_forgot">Не помню код</button>
@@ -1540,6 +1543,20 @@ HTML_PAGE = r"""
             auto_title: 'Account auto-delete', auto_desc: 'By default the account is kept forever until you delete it. You can turn on auto-delete if you do not log in for 3 to 32 months. Every visit resets the countdown. Do not forget to press ✓ at the top.',
             auto_toggle: 'Delete my account if I stay away for long', auto_months: '{n} mo.',
             av_title: 'Photo editor', av_rotate: '⟳ Rotate', av_edit: '✎ Edit photo', del_pass_ph: 'Account password'
+        });
+        Object.assign(T.ru, {
+            a_next: 'Далее', a_pass_title: 'Введи пароль для {e}',
+            a_latin_err: 'Пароль только латиницей: буквы A–Z, цифры и символы, без пробелов.',
+            a_pass_ph: 'Пароль (латиница, от 8 символов)',
+            lock_new: 'Новый код (только цифры, от 4)', lock_cur: 'Текущий код (цифры)', lock_enter: 'Введи код (цифры)',
+            lock_short: 'Код: только цифры, от 4 до 12.'
+        });
+        Object.assign(T.en, {
+            a_next: 'Next', a_pass_title: 'Enter the password for {e}',
+            a_latin_err: 'Password: Latin letters A–Z, digits and symbols only, no spaces.',
+            a_pass_ph: 'Password (Latin, 8+ characters)',
+            lock_new: 'New code (digits only, 4+)', lock_cur: 'Current code (digits)', lock_enter: 'Enter code (digits)',
+            lock_short: 'Code: digits only, 4 to 12.'
         });
         const BOT_LANGS = [
             ['ru', 'Русский'], ['en', 'English'], ['uk', 'Українська'], ['de', 'Deutsch'], ['es', 'Español'], ['fr', 'Français'],
@@ -2975,7 +2992,7 @@ HTML_PAGE = r"""
         //                 ВХОД И РЕГИСТРАЦИЯ
         // =====================================================
         const authScreen = document.getElementById('auth-screen');
-        let authMode = 'login', authStep = 'form', authEmail = '', authDev = false, authAvatar = '', authBusy = false, authLink = false, authPass = '';
+        let authMode = 'login', authStep = 'form', authEmail = '', authDev = false, authAvatar = '', authBusy = false, authLink = false, authPass = '', authPassPage = false;
         const $a = id => document.getElementById(id);
 
         function setAuthErr(msg) { $a('auth-err').textContent = msg || ''; }
@@ -2984,13 +3001,20 @@ HTML_PAGE = r"""
             const form = authStep === 'form';
             $a('tab-login').classList.toggle('active', authMode === 'login');
             $a('tab-register').classList.toggle('active', authMode === 'register');
-            $a('auth-tabs').style.display = form ? 'flex' : 'none';
+            const passPage = form && authMode === 'login' && authPassPage;
+            $a('auth-tabs').style.display = (form && !passPage) ? 'flex' : 'none';
             $a('auth-reg').style.display = (form && authMode === 'register') ? 'flex' : 'none';
             $a('auth-main').style.display = form ? 'flex' : 'none';
+            $a('auth-email').style.display = (authMode === 'register' || !passPage) ? '' : 'none';
+            $a('auth-pass-wrap').style.display = (authMode === 'register' || passPage) ? '' : 'none';
+            const pinfo = $a('auth-pass-info');
+            pinfo.style.display = passPage ? '' : 'none';
+            pinfo.textContent = t('a_pass_title', { e: authEmail });
+            document.querySelectorAll('.auth-acc').forEach(el => { el.style.display = (form && !passPage) ? '' : 'none'; });
             $a('auth-codebox').style.display = form ? 'none' : 'flex';
             $a('auth-resend').style.display = form ? 'none' : '';
-            $a('auth-back').style.display = form ? 'none' : '';
-            $a('auth-submit').textContent = form ? t('a_send_code') : (authLink ? t('a_verified_btn') : t('a_confirm'));
+            $a('auth-back').style.display = (form && !passPage) ? 'none' : '';
+            $a('auth-submit').textContent = form ? t(authMode === 'login' ? (passPage ? 'a_login' : 'a_next') : 'a_send_code') : (authLink ? t('a_verified_btn') : t('a_confirm'));
             $a('auth-code').style.display = authLink ? 'none' : '';
             $a('auth-code-info').textContent = t(authLink ? 'a_link_info' : 'a_code_info', { e: authEmail });
             const dn = $a('auth-dev-note');
@@ -3000,8 +3024,8 @@ HTML_PAGE = r"""
             if (authMode === 'register') renderAuthAvatar();
         }
         function showAuth() { authScreen.classList.add('open'); setAuthMode('login'); }
-        function setAuthMode(m) { authMode = m; authStep = 'form'; setAuthErr(''); renderAuth(); }
-        function authBack() { authStep = 'form'; $a('auth-code').value = ''; setAuthErr(''); renderAuth(); }
+        function setAuthMode(m) { authMode = m; authStep = 'form'; authPassPage = false; setAuthErr(''); renderAuth(); }
+        function authBack() { if (authStep === 'form') { authPassPage = false; } else { authStep = 'form'; $a('auth-code').value = ''; } setAuthErr(''); renderAuth(); }
         function setAuthBusy(b) {
             authBusy = b;
             $a('auth-submit').disabled = b;
@@ -3031,11 +3055,16 @@ HTML_PAGE = r"""
             if (authBusy) return;
             setAuthErr('');
             if (authStep === 'form') {
-                const email = $a('auth-email').value.trim().toLowerCase();
+                const email = (authMode === 'login' && authPassPage) ? authEmail : $a('auth-email').value.trim().toLowerCase();
                 const pass = $a('auth-pass').value;
                 if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email)) return setAuthErr(t('a_bad_email'));
+                                if (!$a('auth-acc1').checked || !$a('auth-acc2').checked) return setAuthErr(t('a_need_accept'));
+                if (authMode === 'login' && !authPassPage) {
+                    authEmail = email; authPassPage = true; renderAuth(); $a('auth-pass').focus();
+                    return;
+                }
                 if (pass.length < 8) return setAuthErr(t('a_short_pass'));
-                if (!$a('auth-acc1').checked || !$a('auth-acc2').checked) return setAuthErr(t('a_need_accept'));
+                if (!/^[\x21-\x7E]+$/.test(pass)) return setAuthErr(t('a_latin_err'));
                 const body = { email: email, password: pass, accept: true };
                 if (authMode === 'register') {
                     const nick = $a('auth-nick').value.trim();
@@ -3133,7 +3162,7 @@ HTML_PAGE = r"""
             const el = document.getElementById(id);
             const show = el.type === 'password';
             el.type = show ? 'text' : 'password';
-            btn.textContent = show ? '🙈' : '👁';
+            btn.innerHTML = show ? EYE_OFF : EYE_OPEN;
         }
 
         // ----- Редактор аватарки -----
@@ -3275,7 +3304,7 @@ HTML_PAGE = r"""
             const cur = document.getElementById('lock-cur').value;
             const nw = document.getElementById('lock-new').value;
             if (getLock() && !(await verifyCode(cur))) return showToast(t('lock_wrong'));
-            if (nw.length < 4) return showToast(t('lock_short'));
+            if (!/^\d{4,12}$/.test(nw)) return showToast(t('lock_short'));
             const salt = Math.random().toString(36).slice(2) + Date.now().toString(36);
             localStorage.setItem(LK('lock'), JSON.stringify({ salt: salt, hash: await hashCode(nw, salt) }));
             document.getElementById('lock-cur').value = '';
@@ -3337,6 +3366,20 @@ HTML_PAGE = r"""
         }
         document.getElementById('auto-on').addEventListener('change', autoUpdate);
         document.getElementById('auto-range').addEventListener('input', autoUpdate);
+
+        // Иконки глаза (белые, не эмодзи): открытый, когда пароль скрыт; перечёркнутый, когда виден
+        const EYE_OPEN = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+        const EYE_OFF = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/><path d="M3 3l18 18"/></svg>';
+        document.querySelectorAll('.eye').forEach(e => { e.innerHTML = EYE_OPEN; });
+        // Пароль: только латиница/цифры/символы. Код-пароль: только цифры.
+        ['auth-pass', 'delete-pass'].forEach(id => document.getElementById(id).addEventListener('input', function () {
+            const v = this.value.replace(/[^\x21-\x7E]/g, '');
+            if (v !== this.value) this.value = v;
+        }));
+        ['lock-input', 'lock-cur', 'lock-new'].forEach(id => document.getElementById(id).addEventListener('input', function () {
+            const v = this.value.replace(/\D/g, '');
+            if (v !== this.value) this.value = v;
+        }));
 
         // При каждом запуске открывается новый пустой чат, а прошлые остаются в меню чатов
         authReady = true;
