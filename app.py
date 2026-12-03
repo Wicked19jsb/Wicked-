@@ -5,6 +5,7 @@ import urllib.error
 import re
 import json
 import os
+import copy
 import hashlib
 import hmac
 import secrets
@@ -40,6 +41,11 @@ BREVO_SENDER = os.environ.get("BREVO_SENDER", "")  # почта-отправит
 # Вариант через Firebase Authentication: письмо со ссылкой подтверждения (нужен только Web API key проекта)
 FIREBASE_API_KEY = os.environ.get("FIREBASE_API_KEY", "")
 
+# Постоянное хранилище аккаунтов в Firestore (чтобы аккаунты не стирались при перезапуске хостинга)
+FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "")
+DB_EMAIL = os.environ.get("DB_EMAIL", "")        # служебный пользователь Firebase, от имени которого сервер пишет в Firestore
+DB_PASSWORD = os.environ.get("DB_PASSWORD", "")
+
 CODE_TTL = 600          # код живёт 10 минут
 RESEND_COOLDOWN = 30    # повторная отправка не чаще раза в 30 секунд
 MAX_CODE_TRIES = 5
@@ -67,7 +73,89 @@ MSG = {
 # =====================================================================
 #                         АККАУНТЫ
 # =====================================================================
+_CACHE = None
+_SAVED = {}
+_FS_TOKEN = {"t": None, "exp": 0}
+
+
+def fs_enabled():
+    return bool(FIREBASE_API_KEY and FIREBASE_PROJECT_ID and DB_EMAIL and DB_PASSWORD)
+
+
+def fs_token():
+    now = time.time()
+    if _FS_TOKEN["t"] and now < _FS_TOKEN["exp"]:
+        return _FS_TOKEN["t"]
+    payload = {"email": DB_EMAIL, "password": DB_PASSWORD, "returnSecureToken": True}
+    try:
+        r = fb_call("accounts:signInWithPassword", payload)
+    except FirebaseError as e:
+        if e.code.startswith(("EMAIL_NOT_FOUND", "INVALID_LOGIN_CREDENTIALS")):
+            r = fb_call("accounts:signUp", payload)   # первый запуск: создаём служебного пользователя
+        else:
+            raise
+    _FS_TOKEN["t"] = r["idToken"]
+    _FS_TOKEN["exp"] = now + int(r.get("expiresIn", "3600")) - 300
+    return _FS_TOKEN["t"]
+
+
+def fs_req(method, path, body=None):
+    url = "https://firestore.googleapis.com/v1/projects/" + FIREBASE_PROJECT_ID + "/databases/(default)/documents/" + path
+    req = urllib.request.Request(url, data=(json.dumps(body).encode("utf-8") if body is not None else None), method=method,
+                                 headers={"Authorization": "Bearer " + fs_token(), "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read()
+            return json.loads(raw.decode("utf-8")) if raw else {}
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            _FS_TOKEN["t"] = None
+        raise RuntimeError("Firestore HTTP %s: %s" % (e.code, e.read().decode("utf-8", errors="ignore")[:300]))
+
+
+def fs_load_all():
+    db = {"users": {}, "sessions": {}}
+    _SAVED.clear()
+    for coll in ("users", "sessions"):
+        page = None
+        while True:
+            r = fs_req("GET", coll + "?pageSize=300" + ("&pageToken=" + urllib.parse.quote(page) if page else ""))
+            for d in r.get("documents", []):
+                val = json.loads(d["fields"]["data"]["stringValue"])
+                docid = d["name"].rsplit("/", 1)[-1]
+                if coll == "users":
+                    db["users"][val["email"]] = val
+                else:
+                    db["sessions"][docid] = val
+                _SAVED[(coll, docid)] = sha(json.dumps(val, ensure_ascii=False, sort_keys=True))
+            page = r.get("nextPageToken")
+            if not page:
+                break
+    return db
+
+
+def fs_persist(db):
+    want = {}
+    for email, u in db["users"].items():
+        want[("users", sha(email))] = json.dumps(u, ensure_ascii=False, sort_keys=True)
+    for th, sv in db["sessions"].items():
+        want[("sessions", th)] = json.dumps(sv, ensure_ascii=False, sort_keys=True)
+    for key, js in want.items():
+        h = sha(js)
+        if _SAVED.get(key) != h:
+            fs_req("PATCH", key[0] + "/" + key[1], {"fields": {"data": {"stringValue": js}}})
+            _SAVED[key] = h
+    for key in [k for k in _SAVED if k not in want]:
+        fs_req("DELETE", key[0] + "/" + key[1])
+        _SAVED.pop(key, None)
+
+
 def load_db():
+    global _CACHE
+    if fs_enabled():
+        if _CACHE is None:
+            _CACHE = fs_load_all()
+        return copy.deepcopy(_CACHE)
     try:
         with open(DB_FILE, "r", encoding="utf-8") as f:
             db = json.load(f)
@@ -79,8 +167,13 @@ def load_db():
 
 
 def save_db(db):
+    global _CACHE
     now = time.time()
     db["sessions"] = {k: v for k, v in db["sessions"].items() if now - v.get("ts", 0) < SESSION_TTL}
+    if fs_enabled():
+        fs_persist(db)
+        _CACHE = db
+        return
     tmp = DB_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(db, f, ensure_ascii=False)
@@ -104,7 +197,16 @@ def sha(s):
 
 def profile_of(u):
     return {"nick": u.get("nick", ""), "pronouns": u.get("pronouns", ""), "about": u.get("about", ""),
-            "avatar": u.get("avatar", ""), "email": u.get("email", "")}
+            "avatar": u.get("avatar", ""), "email": u.get("email", ""), "autodel": u.get("autodel", 0)}
+
+
+def touch_user(email):
+    with DB_LOCK:
+        db = load_db()
+        uu = db["users"].get(email)
+        if uu:
+            uu["last_active"] = time.time()
+            save_db(db)
 
 
 def auth_user():
@@ -115,10 +217,16 @@ def auth_user():
     th = sha(h[7:].strip())
     with DB_LOCK:
         db = load_db()
-        s = db["sessions"].get(th)
-        if not s or time.time() - s.get("ts", 0) > SESSION_TTL:
+        s_ = db["sessions"].get(th)
+        if not s_ or time.time() - s_.get("ts", 0) > SESSION_TTL:
             return None
-        return db["users"].get(s["email"])
+        u = db["users"].get(s_["email"])
+    if u and time.time() - u.get("last_active", 0) > 43200:
+        try:
+            touch_user(u["email"])
+        except Exception as e:
+            print("touch error:", e, flush=True)
+    return u
 
 
 def tr(data, ru, en):
@@ -358,6 +466,8 @@ def api_register_start():
     pronouns = data.get("pronouns") or ""
     about = (data.get("about") or "").strip()[:300]
     avatar = data.get("avatar") or ""
+    if not data.get("accept"):
+        return fail(data, "Нужно принять условия.", "You must accept the terms.")
     if not EMAIL_RE.match(email) or len(email) > 120:
         return fail(data, "Введи корректную почту.", "Enter a valid email.")
     if not domain_exists(email.split("@", 1)[1]):
@@ -399,6 +509,8 @@ def api_login_start():
     data = request.get_json(force=True, silent=True) or {}
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
+    if not data.get("accept"):
+        return fail(data, "Нужно принять условия.", "You must accept the terms.")
     if not EMAIL_RE.match(email):
         return fail(data, "Введи корректную почту.", "Enter a valid email.")
     with DB_LOCK:
@@ -494,6 +606,11 @@ def api_profile():
     pronouns = data.get("pronouns") or ""
     about = (data.get("about") or "").strip()[:300]
     avatar = data.get("avatar") or ""
+    try:
+        autodel = int(data.get("autodel") or 0)
+    except Exception:
+        autodel = 0
+    autodel = max(3, min(32, autodel)) if autodel > 0 else 0
     if not nick:
         return fail(data, "Введи ник.", "Enter a nickname.")
     if pronouns not in ("", "f", "m", "n"):
@@ -505,7 +622,7 @@ def api_profile():
         user = db["users"].get(u["email"])
         if not user:
             return jsonify({"error": "auth"}), 401
-        user.update({"nick": nick, "pronouns": pronouns, "about": about, "avatar": avatar})
+        user.update({"nick": nick, "pronouns": pronouns, "about": about, "avatar": avatar, "autodel": autodel})
         save_db(db)
     return jsonify({"ok": True})
 
@@ -522,17 +639,61 @@ def api_logout():
     return jsonify({"ok": True})
 
 
+def remove_user(email):
+    with DB_LOCK:
+        db = load_db()
+        db["users"].pop(email, None)
+        db["sessions"] = {k: v for k, v in db["sessions"].items() if v.get("email") != email}
+        save_db(db)
+
+
 @app.route('/api/delete', methods=['POST'])
 def api_delete():
     u = auth_user()
     if not u:
         return jsonify({"error": "auth"}), 401
+    data = request.get_json(force=True, silent=True) or {}
+    password = data.get("password") or ""
+    if not check_pw(password, u["pw"]):
+        return fail(data, "Неверный пароль.", "Wrong password.", 403)
+    if fb_enabled():
+        try:
+            r = fb_call("accounts:signInWithPassword", {"email": u["email"], "password": password, "returnSecureToken": True})
+            fb_call("accounts:delete", {"idToken": r["idToken"]})
+        except Exception as e:
+            print("Firebase delete error:", e, flush=True)
+    remove_user(u["email"])
+    return jsonify({"ok": True})
+
+
+def purge_inactive():
+    """Удаляет аккаунты, у которых включено автоудаление и которые давно не заходили."""
     with DB_LOCK:
         db = load_db()
-        db["users"].pop(u["email"], None)
-        db["sessions"] = {k: v for k, v in db["sessions"].items() if v.get("email") != u["email"]}
-        save_db(db)
-    return jsonify({"ok": True})
+        now = time.time()
+        changed = False
+        for email, u in list(db["users"].items()):
+            m = u.get("autodel", 0)
+            last = u.get("last_active") or u.get("created")
+            if m and last and now - last > m * 30.44 * 86400:
+                db["users"].pop(email, None)
+                db["sessions"] = {k: v for k, v in db["sessions"].items() if v.get("email") != email}
+                changed = True
+        if changed:
+            save_db(db)
+
+
+def _purge_loop():
+    time.sleep(60)
+    while True:
+        try:
+            purge_inactive()
+        except Exception as e:
+            print("purge error:", e, flush=True)
+        time.sleep(6 * 3600)
+
+
+threading.Thread(target=_purge_loop, daemon=True).start()
 
 
 # =====================================================================
@@ -814,6 +975,18 @@ HTML_PAGE = r"""
         #reply-who { color: var(--accent); font-size: 13px; font-weight: bold; }
         #reply-text { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         #reply-x { font-size: 20px; cursor: pointer; padding: 4px 8px; user-select: none; -webkit-user-select: none; }
+        /* ---------- Глаз пароля, блокировка, редактор и просмотр фото ---------- */
+        .pass-wrap { position: relative; width: 100%; }
+        .pass-wrap .text-field { padding-right: 48px; }
+        .eye { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); cursor: pointer; font-size: 20px; padding: 4px; user-select: none; -webkit-user-select: none; }
+        #lock-screen { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: var(--bg); color: var(--text); z-index: 97; display: none; overflow-y: auto; padding: 20px; }
+        #lock-screen.open { display: flex; }
+        #avatar-editor { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: var(--bg); color: var(--text); z-index: 92; display: none; flex-direction: column; }
+        #avatar-editor.open { display: flex; }
+        #photo-viewer { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.92); z-index: 96; display: none; flex-direction: column; align-items: center; justify-content: center; padding: 16px; }
+        #photo-viewer.open { display: flex; }
+        #pv-img { max-width: 92vw; max-height: 68vh; border-radius: 16px; object-fit: contain; }
+        .avatar[data-click] { cursor: pointer; }
     </style>
 </head>
 <body>
@@ -826,7 +999,7 @@ HTML_PAGE = r"""
         </div>
         <div id="chat-list"></div>
         <div id="sidebar-footer">
-            <div id="profile-badge"><div class="avatar avatar-sm" id="avatar-sm"></div><span id="profile-name"></span></div>
+            <div id="profile-badge"><div class="avatar avatar-sm" id="avatar-sm" data-click="1" onclick="viewAvatar('badge')"></div><span id="profile-name"></span></div>
             <div id="settings-btn" onclick="openSettings()" title="Настройки" data-i18n-title="settings">
                 <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
                     <circle cx="12" cy="12" r="3"/>
@@ -965,7 +1138,7 @@ HTML_PAGE = r"""
                             <div class="section-title" data-i18n="acc_title">Настройки аккаунта</div>
                             <div class="opt-desc" id="acc-email"></div>
                             <div class="avatar-row">
-                                <div class="avatar avatar-big" id="avatar-big"></div>
+                                <div class="avatar avatar-big" id="avatar-big" data-click="1" onclick="viewAvatar('draft')"></div>
                                 <div class="avatar-btns">
                                     <button class="opt-btn" onclick="pickAvatar()" data-i18n="avatar_pick">Выбрать фото</button>
                                     <button class="opt-btn" id="avatar-del-btn" onclick="removeAvatar()" data-i18n="avatar_del">Убрать фото</button>
@@ -988,7 +1161,21 @@ HTML_PAGE = r"""
                         <div class="sp-card">
                             <button class="opt-btn" style="flex:none;" onclick="logout()" data-i18n="a_logout">Выйти из аккаунта</button>
                             <button class="danger-btn" onclick="openDeleteConfirm()" data-i18n="del_acc">Удалить аккаунт</button>
-                            <div class="opt-desc" data-i18n="del_acc_desc">Удалит все чаты, память и настройки.</div>
+                            <div class="opt-desc" data-i18n="del_acc_desc">Удалит аккаунт, все чаты, память и настройки.</div>
+                        </div>
+                        <div class="sp-card">
+                            <div class="section-title" data-i18n="lock_set_title">Код-пароль приложения</div>
+                            <div class="opt-desc" data-i18n="lock_desc">Если задать код, приложение будет просить его при каждом открытии. Это защита от посторонних глаз на этом устройстве.</div>
+                            <div class="pass-wrap" id="lock-cur-wrap" style="display:none;"><input type="password" id="lock-cur" class="text-field" placeholder="Текущий код" data-i18n-ph="lock_cur" autocomplete="off"><span class="eye" onclick="togglePass('lock-cur', this)">👁</span></div>
+                            <div class="pass-wrap"><input type="password" id="lock-new" class="text-field" placeholder="Новый код (от 4 символов)" data-i18n-ph="lock_new" autocomplete="off"><span class="eye" onclick="togglePass('lock-new', this)">👁</span></div>
+                            <button class="opt-btn" style="flex:none;" onclick="setLockCode()" data-i18n="lock_set_btn">Установить код</button>
+                            <button class="opt-btn btn-red" id="lock-rm-btn" style="flex:none; display:none;" onclick="removeLockCode()" data-i18n="lock_remove_btn">Убрать код</button>
+                        </div>
+                        <div class="sp-card">
+                            <div class="section-title" data-i18n="auto_title">Автоудаление аккаунта</div>
+                            <div class="opt-desc" data-i18n="auto_desc">По умолчанию аккаунт хранится вечно, пока ты сам его не удалишь. Можно включить автоудаление, если не заходить от 3 до 32 месяцев. Каждый заход сбрасывает отсчёт. Не забудь нажать ✓ вверху.</div>
+                            <label class="check-row"><input type="checkbox" id="auto-on"><span data-i18n="auto_toggle">Удалять аккаунт, если я долго не захожу</span></label>
+                            <div class="fs-row"><span style="font-size:13px;">3</span><input type="range" id="auto-range" min="3" max="32" step="1" value="12"><span style="font-size:13px;">32</span><span class="fs-val" id="auto-val" style="min-width:64px;"></span></div>
                         </div>
                         <div class="sp-card">
                             <div class="section-title" data-i18n="proto_title">Протокол Викеда</div>
@@ -1026,6 +1213,7 @@ HTML_PAGE = r"""
         <div class="confirm-title" data-i18n="confirm_title">Подтвердите.</div>
         <div class="confirm-text" data-i18n="confirm_text">Все чаты, память и настройки будут удалены без возможности восстановления.</div>
         <div class="confirm-box">
+            <div class="pass-wrap"><input type="password" id="delete-pass" class="text-field" placeholder="Пароль от аккаунта" data-i18n-ph="del_pass_ph" autocomplete="off"><span class="eye" onclick="togglePass('delete-pass', this)">👁</span></div>
             <button class="danger-btn" id="delete-confirm-btn" disabled onclick="doDeleteAccount()"></button>
             <button class="opt-btn" style="flex:none;" onclick="closeDeleteConfirm()" data-i18n="cancel">Отмена</button>
         </div>
@@ -1063,7 +1251,7 @@ HTML_PAGE = r"""
 
             <div id="auth-reg" style="display:none; flex-direction:column; gap:12px;">
                 <div class="avatar-row">
-                    <div class="avatar avatar-big" id="auth-avatar"></div>
+                    <div class="avatar avatar-big" id="auth-avatar" data-click="1" onclick="viewAvatar('auth')"></div>
                     <div class="avatar-btns">
                         <button class="opt-btn" onclick="document.getElementById('auth-avatar-file').click()" data-i18n="avatar_pick">Выбрать фото</button>
                         <button class="opt-btn" onclick="authAvatar='';renderAuthAvatar()" data-i18n="avatar_del">Убрать фото</button>
@@ -1082,7 +1270,7 @@ HTML_PAGE = r"""
 
             <div id="auth-main" style="display:flex; flex-direction:column; gap:12px;">
                 <input type="email" id="auth-email" class="text-field" placeholder="Email" data-i18n-ph="a_email_ph" autocomplete="email" autocapitalize="none">
-                <input type="password" id="auth-pass" class="text-field" placeholder="Пароль" data-i18n-ph="a_pass_ph" autocomplete="current-password">
+                <div class="pass-wrap"><input type="password" id="auth-pass" class="text-field" placeholder="Пароль" data-i18n-ph="a_pass_ph" autocomplete="current-password"><span class="eye" onclick="togglePass('auth-pass', this)">👁</span></div>
             </div>
 
             <div id="auth-codebox" style="display:none; flex-direction:column; gap:12px;">
@@ -1091,11 +1279,51 @@ HTML_PAGE = r"""
                 <input type="text" id="auth-code" class="text-field" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code" style="text-align:center; letter-spacing:6px; font-size:22px;">
             </div>
 
+            <label class="check-row"><input type="checkbox" id="auth-acc1"><span data-i18n="a_accept1">Я принимаю, что создательница приложения НЕ несёт ответственности за последствия использования приложения и за всё, что пишет ИИ.</span></label>
+            <label class="check-row"><input type="checkbox" id="auth-acc2"><span data-i18n="a_accept2">Мне исполнилось 18 лет, я понимаю, что Викед — ИИ и всё, что он пишет, вымышлено.</span></label>
             <div class="auth-err" id="auth-err"></div>
             <button class="opt-btn active" id="auth-submit" style="flex:none;" onclick="authSubmit()"></button>
             <button class="opt-btn" id="auth-resend" style="flex:none; display:none;" onclick="authResend()" data-i18n="a_resend">Отправить код ещё раз</button>
             <button class="opt-btn" id="auth-back" style="flex:none; display:none;" onclick="authBack()" data-i18n="a_back">← Назад</button>
         </div>
+    </div>
+
+    <!-- Блокировка кодом -->
+    <div id="lock-screen">
+        <div class="auth-card">
+            <div class="welcome-title" data-i18n="lock_title">Приложение заблокировано</div>
+            <div id="lock-main" style="display:flex; flex-direction:column; gap:12px;">
+                <div class="pass-wrap"><input type="password" id="lock-input" class="text-field" placeholder="Введи код-пароль" data-i18n-ph="lock_enter" autocomplete="off"><span class="eye" onclick="togglePass('lock-input', this)">👁</span></div>
+                <div class="auth-err" id="lock-err"></div>
+                <button class="opt-btn active" style="flex:none;" onclick="tryUnlock()" data-i18n="lock_unlock">Разблокировать</button>
+                <button class="opt-btn" style="flex:none;" onclick="lockForgot(true)" data-i18n="lock_forgot">Не помню код</button>
+            </div>
+            <div id="lock-reset" style="display:none; flex-direction:column; gap:12px;">
+                <div class="auth-info" data-i18n="lock_reset_text">Можно сбросить аккаунт на этом устройстве и разблокировать приложение. Будут удалены все чаты, память, фон и настройки, а также сам код. Вход в аккаунт (почта и пароль) останется. Это нельзя отменить.</div>
+                <button class="danger-btn" onclick="lockReset()" data-i18n="lock_reset_btn">Сбросить и разблокировать</button>
+                <button class="opt-btn" style="flex:none;" onclick="lockForgot(false)" data-i18n="a_back">← Назад</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Редактор аватарки -->
+    <div id="avatar-editor">
+        <div class="sp-header">
+            <span class="sp-x" onclick="avCancel()">✖</span>
+            <span class="sp-title" data-i18n="av_title">Редактор фото</span>
+            <span class="sp-ok" onclick="avAccept()">✓</span>
+        </div>
+        <div style="flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:18px; padding:16px;">
+            <canvas id="av-canvas" width="300" height="300" style="touch-action:none; max-width:100%; border-radius:12px; background:#000;"></canvas>
+            <div class="fs-row" style="width:300px; max-width:100%;"><span style="font-size:18px;">−</span><input type="range" id="av-zoom" min="1" max="4" step="0.01" value="1"><span style="font-size:18px;">+</span></div>
+            <button class="opt-btn" style="flex:none; width:300px; max-width:100%;" onclick="avRotate()" data-i18n="av_rotate">⟳ Повернуть</button>
+        </div>
+    </div>
+
+    <!-- Просмотр фото -->
+    <div id="photo-viewer" onclick="closeViewer()">
+        <img id="pv-img" alt="">
+        <button class="opt-btn" id="pv-edit" style="flex:none; margin-top:16px; width:220px;" onclick="event.stopPropagation(); editFromViewer()" data-i18n="av_edit">✎ Изменить фото</button>
     </div>
 
     <header>
@@ -1283,6 +1511,36 @@ HTML_PAGE = r"""
             a_link_info: 'We sent an email to {e}. Open it, click the verification link (check Spam), then come back and press the button below.',
             a_verified_btn: 'I verified my email'
         });
+        Object.assign(T.ru, {
+            a_accept1: 'Я принимаю, что создательница приложения НЕ несёт ответственности за последствия использования приложения и за всё, что пишет ИИ.',
+            a_accept2: 'Мне исполнилось 18 лет, я понимаю, что Викед — ИИ и всё, что он пишет, вымышлено.',
+            a_need_accept: 'Нужно поставить обе галочки.',
+            lock_set_title: 'Код-пароль приложения', lock_desc: 'Если задать код, приложение будет просить его при каждом открытии. Это защита от посторонних глаз на этом устройстве.',
+            lock_cur: 'Текущий код', lock_new: 'Новый код (от 4 символов)', lock_set_btn: 'Установить код', lock_remove_btn: 'Убрать код',
+            lock_short: 'Код должен быть от 4 символов.', lock_saved: 'Код установлен.', lock_removed: 'Код убран.', lock_wrong: 'Неверный код.',
+            lock_title: 'Приложение заблокировано', lock_enter: 'Введи код-пароль', lock_unlock: 'Разблокировать', lock_forgot: 'Не помню код',
+            lock_reset_text: 'Можно сбросить аккаунт на этом устройстве и разблокировать приложение. Будут удалены все чаты, память, фон и настройки, а также сам код. Вход в аккаунт (почта и пароль) останется. Это нельзя отменить.',
+            lock_reset_btn: 'Сбросить и разблокировать', lock_reset_q: 'Точно сбросить? Все чаты и настройки на этом устройстве будут удалены.',
+            lock_wait: 'Слишком много попыток. Подожди {n} сек.',
+            auto_title: 'Автоудаление аккаунта', auto_desc: 'По умолчанию аккаунт хранится вечно, пока ты сам его не удалишь. Можно включить автоудаление, если не заходить от 3 до 32 месяцев. Каждый заход сбрасывает отсчёт. Не забудь нажать ✓ вверху.',
+            auto_toggle: 'Удалять аккаунт, если я долго не захожу', auto_months: '{n} мес.',
+            av_title: 'Редактор фото', av_rotate: '⟳ Повернуть', av_edit: '✎ Изменить фото', del_pass_ph: 'Пароль от аккаунта'
+        });
+        Object.assign(T.en, {
+            a_accept1: 'I accept that the creator of the app is NOT responsible for the consequences of using the app or for anything the AI writes.',
+            a_accept2: "I am 18 or older, and I understand that Wicked is an AI and everything it writes is fictional.",
+            a_need_accept: 'Both checkboxes are required.',
+            lock_set_title: 'App passcode', lock_desc: 'If you set a code, the app will ask for it every time it is opened. It protects against prying eyes on this device.',
+            lock_cur: 'Current code', lock_new: 'New code (4+ characters)', lock_set_btn: 'Set code', lock_remove_btn: 'Remove code',
+            lock_short: 'The code must be at least 4 characters.', lock_saved: 'Code set.', lock_removed: 'Code removed.', lock_wrong: 'Wrong code.',
+            lock_title: 'App is locked', lock_enter: 'Enter passcode', lock_unlock: 'Unlock', lock_forgot: "I don't remember the code",
+            lock_reset_text: 'You can reset the account on this device and unlock the app. All chats, memory, background and settings will be deleted, along with the code. Your login (email and password) stays. This cannot be undone.',
+            lock_reset_btn: 'Reset and unlock', lock_reset_q: 'Really reset? All chats and settings on this device will be deleted.',
+            lock_wait: 'Too many attempts. Wait {n}s.',
+            auto_title: 'Account auto-delete', auto_desc: 'By default the account is kept forever until you delete it. You can turn on auto-delete if you do not log in for 3 to 32 months. Every visit resets the countdown. Do not forget to press ✓ at the top.',
+            auto_toggle: 'Delete my account if I stay away for long', auto_months: '{n} mo.',
+            av_title: 'Photo editor', av_rotate: '⟳ Rotate', av_edit: '✎ Edit photo', del_pass_ph: 'Account password'
+        });
         const BOT_LANGS = [
             ['ru', 'Русский'], ['en', 'English'], ['uk', 'Українська'], ['de', 'Deutsch'], ['es', 'Español'], ['fr', 'Français'],
             ['it', 'Italiano'], ['pt', 'Português'], ['tr', 'Türkçe'], ['zh', '中文'], ['ja', '日本語'], ['ko', '한국어'], ['ar', 'العربية']
@@ -1461,7 +1719,7 @@ HTML_PAGE = r"""
         };
         function defaultSettings() {
             return { name: '', theme: 'dark', animate: true, fontSize: 15, uiScale: 70, lang: 'ru', botLang: 'ru',
-                showTime: true, pronouns: '', about: '', aboutShare: true, avatar: '', protocol: DEFAULT_PROTO.ru,
+                showTime: true, pronouns: '', about: '', aboutShare: true, avatar: '', autodel: 0, protocol: DEFAULT_PROTO.ru,
                 bg: { on: false, bright: 100, blur: 0 },
                 custom: { dark: { bg: null, accent: null }, light: { bg: null, accent: null } } };
         }
@@ -1479,6 +1737,7 @@ HTML_PAGE = r"""
                 if (typeof s.aboutShare === 'boolean') settings.aboutShare = s.aboutShare;
                 if (typeof s.avatar === 'string' && s.avatar.indexOf('data:image/') === 0 && s.avatar.length < 300000) settings.avatar = s.avatar;
                 if (typeof s.about === 'string') settings.about = s.about.slice(0, 300);
+                if (typeof s.autodel === 'number' && s.autodel >= 0 && s.autodel <= 32) settings.autodel = Math.round(s.autodel);
                 if (typeof s.protocol === 'string') settings.protocol = s.protocol.slice(0, 1500);
                 if (s.bg && typeof s.bg === 'object') settings.bg = { on: !!s.bg.on, bright: Math.min(100, Math.max(20, +s.bg.bright || 100)), blur: Math.min(20, Math.max(0, +s.bg.blur || 0)) };
                 if (typeof s.uiScale === 'number') settings.uiScale = Math.min(110, Math.max(50, Math.round(s.uiScale)));
@@ -1582,6 +1841,12 @@ HTML_PAGE = r"""
             document.getElementById('sc-range').value = draft.uiScale;
             document.getElementById('sc-val').textContent = draft.uiScale + '%';
             document.getElementById('fs-val').textContent = draft.fontSize + ' px';
+            const ao = draft.autodel > 0;
+            const arng = document.getElementById('auto-range');
+            document.getElementById('auto-on').checked = ao;
+            if (ao) arng.value = draft.autodel;
+            arng.disabled = !ao;
+            document.getElementById('auto-val').textContent = t('auto_months', { n: arng.value });
             const cur = currentColors(draft);
             buildSwatches('bg-swatches', BG_PRESETS[draft.theme], cur.bg, 'bg');
             buildSwatches('accent-swatches', ACCENT_PRESETS, cur.accent, 'accent');
@@ -1627,22 +1892,16 @@ HTML_PAGE = r"""
             renderAvatar(document.getElementById('avatar-sm'), settings.avatar, settings.name);
             document.getElementById('profile-name').textContent = settings.name || '';
         }
-        // Сжимает выбранное фото до квадрата 256x256 (для аватарки)
+        // Выбранное фото открывается в редакторе (двигать, масштаб, поворот), результат 400x400
         function readAvatarFile(f, cb) {
             const reader = new FileReader();
             reader.onload = () => {
                 const img = new Image();
-                img.onload = () => {
-                    const size = 256;
-                    const c = document.createElement('canvas');
-                    c.width = size; c.height = size;
-                    const m = Math.min(img.width, img.height);
-                    c.getContext('2d').drawImage(img, (img.width - m) / 2, (img.height - m) / 2, m, m, 0, 0, size, size);
-                    cb(c.toDataURL('image/jpeg', 0.85));
-                };
+                img.onload = () => openAvatarEditor(img, cb);
                 img.onerror = () => showToast(t('bg_err'));
                 img.src = reader.result;
             };
+            reader.onerror = () => showToast(t('bg_err'));
             reader.readAsDataURL(f);
         }
         const avatarFile = document.getElementById('avatar-file');
@@ -1702,6 +1961,7 @@ HTML_PAGE = r"""
             aboutShare.checked = draft.aboutShare !== false;
             protoInput.value = draft.protocol || '';
             document.getElementById('acc-email').textContent = SESSION ? t('a_email_label', { e: SESSION.email }) : '';
+            renderLockUi();
             renderSettings();
             settingsPage.classList.add('open');
         }
@@ -1735,7 +1995,7 @@ HTML_PAGE = r"""
                 return;
             }
             const nameChanged = nm !== settings.name || draft.lang !== settings.lang;
-            const profChanged = nm !== settings.name || draft.pronouns !== settings.pronouns || draft.about !== settings.about || draft.avatar !== settings.avatar;
+            const profChanged = nm !== settings.name || draft.pronouns !== settings.pronouns || draft.about !== settings.about || draft.avatar !== settings.avatar || draft.autodel !== settings.autodel;
             const timeChanged = draft.showTime !== settings.showTime;
             settings = clone(draft);
             try { saveSettings(); } catch (e) { showToast(t('bg_fail')); }
@@ -1861,6 +2121,7 @@ HTML_PAGE = r"""
 
         function openDeleteConfirm() {
             deletePage.classList.add('open');
+            document.getElementById('delete-pass').value = '';
             let n = 5;
             deleteBtn.disabled = true;
             deleteBtn.textContent = t('del_wait', { n: n });
@@ -1887,7 +2148,14 @@ HTML_PAGE = r"""
             loaderPage.classList.add('open');
             let ok = false;
             try {
-                const r = await fetch('/api/delete', { method: 'POST', headers: authHeaders(), body: '{}' });
+                const r = await fetch('/api/delete', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ password: document.getElementById('delete-pass').value, lang: curLang }) });
+                if (r.status === 403) {
+                    let dd = {};
+                    try { dd = await r.json(); } catch (e2) {}
+                    loaderPage.classList.remove('open');
+                    showToast(dd.error || t('net_err'));
+                    return;
+                }
                 ok = r.ok || r.status === 401;
             } catch (e) {}
             if (!ok) {
@@ -1911,7 +2179,7 @@ HTML_PAGE = r"""
         (function () {
             let sx = 0, sy = 0, mode = null;
             function blocked() {
-                return ['settings-page', 'auth-screen', 'delete-page', 'bg-editor', 'loader-page'].some(id => document.getElementById(id).classList.contains('open'));
+                return ['settings-page', 'auth-screen', 'delete-page', 'bg-editor', 'loader-page', 'lock-screen', 'avatar-editor'].some(id => document.getElementById(id).classList.contains('open'));
             }
             document.addEventListener('touchstart', e => {
                 const tc = e.touches[0];
@@ -2767,7 +3035,8 @@ HTML_PAGE = r"""
                 const pass = $a('auth-pass').value;
                 if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email)) return setAuthErr(t('a_bad_email'));
                 if (pass.length < 8) return setAuthErr(t('a_short_pass'));
-                const body = { email: email, password: pass };
+                if (!$a('auth-acc1').checked || !$a('auth-acc2').checked) return setAuthErr(t('a_need_accept'));
+                const body = { email: email, password: pass, accept: true };
                 if (authMode === 'register') {
                     const nick = $a('auth-nick').value.trim();
                     if (!nick) return setAuthErr(t('a_need_nick'));
@@ -2823,7 +3092,7 @@ HTML_PAGE = r"""
                 let s = {};
                 try { s = JSON.parse(localStorage.getItem(key)) || {}; } catch (e) {}
                 if (s.theme !== 'dark' && s.theme !== 'light') s.theme = 'dark';
-                s.name = p.nick || ''; s.pronouns = p.pronouns || ''; s.about = p.about || ''; s.avatar = p.avatar || '';
+                s.name = p.nick || ''; s.pronouns = p.pronouns || ''; s.about = p.about || ''; s.avatar = p.avatar || ''; s.autodel = p.autodel || 0;
                 localStorage.setItem(key, JSON.stringify(s));
                 localStorage.setItem('wicked_session', JSON.stringify({ token: d.token, uid: uid, email: d.email }));
             } catch (e) {}
@@ -2835,7 +3104,7 @@ HTML_PAGE = r"""
             try {
                 const r = await fetch('/api/profile', {
                     method: 'POST', headers: authHeaders(),
-                    body: JSON.stringify({ nick: settings.name, pronouns: settings.pronouns, about: settings.about, avatar: settings.avatar, lang: curLang })
+                    body: JSON.stringify({ nick: settings.name, pronouns: settings.pronouns, about: settings.about, avatar: settings.avatar, autodel: settings.autodel || 0, lang: curLang })
                 });
                 if (r.status === 401) forceLogout();
             } catch (e) {}
@@ -2848,6 +3117,7 @@ HTML_PAGE = r"""
                 const p = d.profile;
                 if (!p) return;
                 const changed = p.nick !== settings.name;
+                settings.autodel = p.autodel || 0;
                 settings.name = p.nick; settings.pronouns = p.pronouns || ''; settings.about = p.about || ''; settings.avatar = p.avatar || '';
                 saveSettings();
                 draft = clone(settings);
@@ -2856,10 +3126,222 @@ HTML_PAGE = r"""
             } catch (e) {}
         }
 
+        // =====================================================
+        //   ГЛАЗ ПАРОЛЯ, РЕДАКТОР И ПРОСМОТР ФОТО, КОД-ПАРОЛЬ, АВТОУДАЛЕНИЕ
+        // =====================================================
+        function togglePass(id, btn) {
+            const el = document.getElementById(id);
+            const show = el.type === 'password';
+            el.type = show ? 'text' : 'password';
+            btn.textContent = show ? '🙈' : '👁';
+        }
+
+        // ----- Редактор аватарки -----
+        const avEd = document.getElementById('avatar-editor');
+        const avCv = document.getElementById('av-canvas');
+        const avZoom = document.getElementById('av-zoom');
+        const AV = 300;
+        let avSrc = null, avCb = null, avMin = 1, avScale = 1, avX = AV / 2, avY = AV / 2, avDrag = null;
+
+        function avResetView() {
+            avMin = AV / Math.min(avSrc.width, avSrc.height);
+            avScale = avMin; avX = AV / 2; avY = AV / 2;
+            avZoom.value = 1;
+        }
+        function avClamp() {
+            const w = avSrc.width * avScale, h = avSrc.height * avScale;
+            avX = Math.min(w / 2, Math.max(AV - w / 2, avX));
+            avY = Math.min(h / 2, Math.max(AV - h / 2, avY));
+        }
+        function avDraw() {
+            avClamp();
+            const c = avCv.getContext('2d');
+            const w = avSrc.width * avScale, h = avSrc.height * avScale;
+            c.clearRect(0, 0, AV, AV);
+            c.drawImage(avSrc, avX - w / 2, avY - h / 2, w, h);
+            c.save();
+            c.fillStyle = 'rgba(0,0,0,0.55)';
+            c.beginPath();
+            c.rect(0, 0, AV, AV);
+            c.arc(AV / 2, AV / 2, AV / 2 - 6, 0, Math.PI * 2, true);
+            c.fill('evenodd');
+            c.strokeStyle = 'rgba(255,255,255,0.9)';
+            c.lineWidth = 2;
+            c.beginPath();
+            c.arc(AV / 2, AV / 2, AV / 2 - 6, 0, Math.PI * 2);
+            c.stroke();
+            c.restore();
+        }
+        function openAvatarEditor(img, cb) {
+            const k = Math.min(1, 1200 / Math.max(img.width, img.height));
+            const cv = document.createElement('canvas');
+            cv.width = Math.max(1, Math.round(img.width * k));
+            cv.height = Math.max(1, Math.round(img.height * k));
+            cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+            avSrc = cv; avCb = cb;
+            avResetView();
+            avEd.classList.add('open');
+            avDraw();
+        }
+        function avRotate() {
+            if (!avSrc) return;
+            const cv = document.createElement('canvas');
+            cv.width = avSrc.height; cv.height = avSrc.width;
+            const c = cv.getContext('2d');
+            c.translate(cv.width / 2, cv.height / 2);
+            c.rotate(Math.PI / 2);
+            c.drawImage(avSrc, -avSrc.width / 2, -avSrc.height / 2);
+            avSrc = cv;
+            avResetView();
+            avDraw();
+        }
+        function avCancel() { avEd.classList.remove('open'); avSrc = null; avCb = null; }
+        function avAccept() {
+            if (!avSrc) return avCancel();
+            const OUT = 400, k = OUT / AV;
+            const cv = document.createElement('canvas');
+            cv.width = OUT; cv.height = OUT;
+            const c = cv.getContext('2d');
+            c.fillStyle = '#ffffff';
+            c.fillRect(0, 0, OUT, OUT);
+            const w = avSrc.width * avScale, h = avSrc.height * avScale;
+            c.drawImage(avSrc, (avX - w / 2) * k, (avY - h / 2) * k, w * k, h * k);
+            const data = cv.toDataURL('image/jpeg', 0.85);
+            const cb = avCb;
+            avCancel();
+            if (cb) cb(data);
+        }
+        avZoom.addEventListener('input', () => { avScale = avMin * parseFloat(avZoom.value); avDraw(); });
+        avCv.addEventListener('pointerdown', e => { avDrag = { x: e.clientX, y: e.clientY }; try { avCv.setPointerCapture(e.pointerId); } catch (x) {} });
+        avCv.addEventListener('pointermove', e => {
+            if (!avDrag) return;
+            const ratio = AV / avCv.getBoundingClientRect().width;
+            avX += (e.clientX - avDrag.x) * ratio;
+            avY += (e.clientY - avDrag.y) * ratio;
+            avDrag = { x: e.clientX, y: e.clientY };
+            avDraw();
+        });
+        ['pointerup', 'pointercancel'].forEach(ev => avCv.addEventListener(ev, () => { avDrag = null; }));
+
+        // ----- Просмотр фото по нажатию на аватарку -----
+        let viewerKind = null;
+        function pickerFor(kind) { (kind === 'draft' ? avatarFile : $a('auth-avatar-file')).click(); }
+        function viewAvatar(kind) {
+            const src = kind === 'badge' ? settings.avatar : (kind === 'draft' ? draft.avatar : authAvatar);
+            if (!src) { if (kind !== 'badge') pickerFor(kind); return; }
+            viewerKind = kind;
+            document.getElementById('pv-img').src = src;
+            document.getElementById('pv-edit').style.display = kind === 'badge' ? 'none' : '';
+            document.getElementById('photo-viewer').classList.add('open');
+        }
+        function closeViewer() { document.getElementById('photo-viewer').classList.remove('open'); }
+        function applyAvatar(kind, data) {
+            if (kind === 'draft') { draft.avatar = data; renderSettings(); }
+            else if (kind === 'auth') { authAvatar = data; renderAuthAvatar(); }
+        }
+        function editFromViewer() {
+            const k = viewerKind;
+            const src = k === 'draft' ? draft.avatar : authAvatar;
+            if (!src) return;
+            const img = new Image();
+            img.onload = () => { closeViewer(); openAvatarEditor(img, data => applyAvatar(k, data)); };
+            img.src = src;
+        }
+
+        // ----- Код-пароль -----
+        async function hashCode(code, salt) {
+            const str = salt + ':' + code;
+            try {
+                const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+                return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+            } catch (e) {
+                let h = 5381;
+                for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+                return 'x' + h;
+            }
+        }
+        function getLock() { try { return JSON.parse(localStorage.getItem(LK('lock'))); } catch (e) { return null; } }
+        async function verifyCode(code) {
+            const lk = getLock();
+            if (!lk) return true;
+            return (await hashCode(code, lk.salt)) === lk.hash;
+        }
+        function renderLockUi() {
+            const has = !!getLock();
+            document.getElementById('lock-cur-wrap').style.display = has ? '' : 'none';
+            document.getElementById('lock-rm-btn').style.display = has ? '' : 'none';
+        }
+        async function setLockCode() {
+            const cur = document.getElementById('lock-cur').value;
+            const nw = document.getElementById('lock-new').value;
+            if (getLock() && !(await verifyCode(cur))) return showToast(t('lock_wrong'));
+            if (nw.length < 4) return showToast(t('lock_short'));
+            const salt = Math.random().toString(36).slice(2) + Date.now().toString(36);
+            localStorage.setItem(LK('lock'), JSON.stringify({ salt: salt, hash: await hashCode(nw, salt) }));
+            document.getElementById('lock-cur').value = '';
+            document.getElementById('lock-new').value = '';
+            renderLockUi();
+            showToast(t('lock_saved'));
+        }
+        async function removeLockCode() {
+            if (!(await verifyCode(document.getElementById('lock-cur').value))) return showToast(t('lock_wrong'));
+            localStorage.removeItem(LK('lock'));
+            document.getElementById('lock-cur').value = '';
+            renderLockUi();
+            showToast(t('lock_removed'));
+        }
+        const lockScreen = document.getElementById('lock-screen');
+        let lockFails = 0, lockUntil = 0;
+        function showLock() {
+            lockScreen.classList.add('open');
+            lockForgot(false);
+            document.getElementById('lock-input').value = '';
+            setTimeout(() => document.getElementById('lock-input').focus(), 100);
+        }
+        function lockForgot(on) {
+            document.getElementById('lock-main').style.display = on ? 'none' : 'flex';
+            document.getElementById('lock-reset').style.display = on ? 'flex' : 'none';
+            document.getElementById('lock-err').textContent = '';
+        }
+        async function tryUnlock() {
+            const err = document.getElementById('lock-err');
+            const left = Math.ceil((lockUntil - Date.now()) / 1000);
+            if (left > 0) { err.textContent = t('lock_wait', { n: left }); return; }
+            const v = document.getElementById('lock-input').value;
+            if (await verifyCode(v)) {
+                lockFails = 0;
+                lockScreen.classList.remove('open');
+                document.getElementById('lock-input').value = '';
+                err.textContent = '';
+            } else {
+                lockFails++;
+                err.textContent = t('lock_wrong');
+                if (lockFails >= 5) { lockFails = 0; lockUntil = Date.now() + 30000; err.textContent = t('lock_wait', { n: 30 }); }
+            }
+        }
+        document.getElementById('lock-input').addEventListener('keypress', e => { if (e.key === 'Enter') { e.preventDefault(); tryUnlock(); } });
+        function lockReset() {
+            if (!confirm(t('lock_reset_q'))) return;
+            try {
+                Object.keys(localStorage).filter(k => k.indexOf('wicked_' + UID + '_') === 0).forEach(k => localStorage.removeItem(k));
+            } catch (e) {}
+            location.reload();
+        }
+
+        // ----- Автоудаление аккаунта (настраивается в черновике, сохраняется по ✓) -----
+        function autoUpdate() {
+            const on = document.getElementById('auto-on').checked;
+            const v = parseInt(document.getElementById('auto-range').value, 10);
+            draft.autodel = on ? v : 0;
+            renderSettings();
+        }
+        document.getElementById('auto-on').addEventListener('change', autoUpdate);
+        document.getElementById('auto-range').addEventListener('input', autoUpdate);
+
         // При каждом запуске открывается новый пустой чат, а прошлые остаются в меню чатов
         authReady = true;
         createNewChat();
-        if (!SESSION) showAuth(); else refreshProfile();
+        if (!SESSION) showAuth(); else { if (getLock()) showLock(); refreshProfile(); }
     </script>
 </body>
 </html>
