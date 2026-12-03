@@ -3133,7 +3133,11 @@ HTML_PAGE = r"""
             const el = document.getElementById(id);
             const show = el.type === 'password';
             el.type = show ? 'text' : 'password';
-            btn.textContent = show ? '🙈' : '👁';
+            btn.textContent = show ? 'eye = "white_eye = "\033[97m👁\033[0m"
+
+print(white_eye)' : 'white_eye = "\033[97m👁\033[0m"
+
+print(white_eye)';
         }
 
         // ----- Редактор аватарки -----
