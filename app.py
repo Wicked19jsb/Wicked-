@@ -410,8 +410,14 @@ def fb_fail(data, e):
         return fail(data, "Слишком много попыток. Подожди немного.", "Too many attempts. Wait a bit.", 429)
     if c.startswith(("EMAIL_EXISTS", "INVALID_LOGIN_CREDENTIALS", "INVALID_PASSWORD", "EMAIL_NOT_FOUND")):
         return fail(data, "Эта почта уже занята с другим паролем. Используй другую почту.", "This email is already used with another password. Use another email.", 409)
+    if c.startswith("OPERATION_NOT_ALLOWED"):
+        return fail(data, "В Firebase выключен вход по почте. Включи: Authentication → Sign-in method → Email/Password.", "Email sign-in is disabled in Firebase. Enable Authentication → Sign-in method → Email/Password.", 500)
+    if c.startswith("CONFIGURATION_NOT_FOUND"):
+        return fail(data, "В Firebase не запущен раздел Authentication. Открой его и нажми Get started.", "Firebase Authentication is not set up. Open it and press Get started.", 500)
+    if "API_KEY" in c.upper() or c.startswith("API key"):
+        return fail(data, "Неверный ключ FIREBASE_API_KEY на Render. Проверь, что скопирован весь ключ (apiKey).", "Wrong FIREBASE_API_KEY on Render.", 500)
     print("Firebase error:", c, flush=True)
-    return fail(data, "Не удалось отправить письмо. Попробуй позже.", "Couldn't send the email. Try again later.", 500)
+    return fail(data, "Не удалось отправить письмо (ошибка Firebase: " + c[:80] + ").", "Couldn't send the email (Firebase error: " + c[:80] + ").", 500)
 
 
 def issue_session(email):
@@ -3497,6 +3503,15 @@ HTML_PAGE = r"""
 """
 
 
+@app.errorhandler(Exception)
+def on_server_error(e):
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e, HTTPException):
+        return e
+    print("Server error:", repr(e), flush=True)
+    return jsonify({"error": "Ошибка сервера: " + str(e)[:200]}), 500
+
+
 @app.route('/')
 def home():
     return HTML_PAGE
@@ -3504,7 +3519,10 @@ def home():
 
 @app.route('/health')
 def health():
-    return 'ok'
+    # Только состояние настроек (без секретов): помогает понять, что подключено
+    return 'ok | accounts=%s | email=%s' % (
+        'firestore' if fs_enabled() else 'file (сотрётся при перезапуске на бесплатном Render)',
+        'firebase-link' if fb_enabled() else ('brevo/smtp' if smtp_configured() else 'нет (код только в логах)'))
 
 
 @app.route('/describe', methods=['POST'])
