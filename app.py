@@ -27,7 +27,15 @@ API_KEY = os.environ.get("GROQ_API_KEY", "")
 API_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODEL = "openai/gpt-oss-120b"
 VISION_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")  # модель, которая «видит» картинки (бесплатно на Groq)
-SMALL_MODEL = "openai/gpt-oss-20b"  # лёгкая модель для памяти и названий: экономит лимит основной
+SMALL_MODEL = "openai/gpt-oss-20b"
+# OpenRouter (запасной или основной источник ИИ; бесплатные модели имеют суффикс :free)
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OR_MODEL = os.environ.get("OPENROUTER_MODEL", "openai/gpt-oss-120b:free")
+OR_SMALL_MODEL = os.environ.get("OPENROUTER_SMALL_MODEL", "openai/gpt-oss-20b:free")
+OR_VISION_MODEL = os.environ.get("OPENROUTER_VISION_MODEL", "")   # пусто = подобрать бесплатную vision-модель автоматически
+OPENROUTER_REFERER = os.environ.get("OPENROUTER_REFERER", "https://onrender.com")
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "groq" if API_KEY.strip() else "openrouter")  # какой пробовать первым: groq или openrouter  # лёгкая модель для памяти и названий: экономит лимит основной
 
 # ---------- НАСТРОЙКИ АККАУНТОВ И ПОЧТЫ ----------
 # Где хранить аккаунты (на хостинге укажи папку с постоянным диском через DATA_DIR)
@@ -712,29 +720,99 @@ threading.Thread(target=_purge_loop, daemon=True).start()
 # =====================================================================
 #                         ИИ И ПОИСК
 # =====================================================================
-def llm(messages, temperature=0.7, model=None, max_tokens=None, extra=None):
-    """Запрос к Groq. Тело отправляется как UTF-8 байты."""
-    payload = json.dumps(
-        {"model": model or MODEL, "messages": messages, "temperature": temperature,
-         **({"max_tokens": max_tokens} if max_tokens else {}), **(extra or {})},
-        ensure_ascii=False,
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        API_URL,
-        data=payload,
-        headers={
-            "Content-Type": "application/json; charset=utf-8",
-            "Authorization": "Bearer " + API_KEY.strip(),
-            "User-Agent": "Mozilla/5.0",
-        },
-    )
+def _provider_order(prefer=None):
+    order = []
+    for p in ([prefer] if prefer else []) + [LLM_PROVIDER, "groq", "openrouter"]:
+        has_key = (p == "groq" and API_KEY.strip()) or (p == "openrouter" and OPENROUTER_API_KEY.strip())
+        if p not in order and has_key:
+            order.append(p)
+    return order
+
+
+def _chat(provider, model, messages, temperature=0.7, max_tokens=None, extra=None):
+    """Один запрос к выбранному провайдеру (Groq или OpenRouter). Тело отправляется как UTF-8 байты."""
+    if provider == "openrouter":
+        url, key = OPENROUTER_URL, OPENROUTER_API_KEY
+        hdr = {"HTTP-Referer": OPENROUTER_REFERER, "X-Title": "Wicked"}
+        if extra and "reasoning_effort" in extra:
+            v = extra["reasoning_effort"]
+            extra = {"reasoning": {"effort": v}} if v in ("low", "medium", "high") else None
+    else:
+        url, key, hdr = API_URL, API_KEY, {}
+
+    def call(ex):
+        body = {"model": model, "messages": messages, "temperature": temperature,
+                **({"max_tokens": max_tokens} if max_tokens else {}), **(ex or {})}
+        req = urllib.request.Request(
+            url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=utf-8", "Authorization": "Bearer " + key.strip(),
+                     "User-Agent": "Mozilla/5.0", **hdr})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raise RuntimeError("HTTP %s: %s" % (e.code, e.read().decode("utf-8", errors="ignore")[:300]))
+        if "choices" not in data:
+            raise RuntimeError("API: " + json.dumps(data.get("error", data), ensure_ascii=False)[:300])
+        return data["choices"][0]["message"].get("content") or ""
+
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"HTTP {e.code}: {body[:300]}")
-    return data["choices"][0]["message"]["content"] or ""
+        return call(extra)
+    except RuntimeError as e:
+        if extra and str(e).startswith("HTTP 400"):
+            return call(None)   # параметр не поддерживается моделью: пробуем без него
+        raise
+
+
+def llm(messages, temperature=0.7, model=None, max_tokens=None, extra=None, role="main", provider=None):
+    """Пробует провайдеров по очереди (основной, потом запасной). role: main или small."""
+    cands = []
+    for p in _provider_order(provider):
+        if p == "groq":
+            ms = [model] if model else ([SMALL_MODEL, MODEL] if role == "small" else [MODEL])
+        else:
+            ms = [OR_SMALL_MODEL, OR_MODEL] if role == "small" else [OR_MODEL]
+        for mdl in ms:
+            cands.append((p, mdl))
+    if not cands:
+        raise RuntimeError("Не задан ни GROQ_API_KEY, ни OPENROUTER_API_KEY")
+    last, empty = None, False
+    for p, mdl in cands:
+        try:
+            r = _chat(p, mdl, messages, temperature, max_tokens, extra)
+            if r.strip() or role != "small":
+                return r
+            empty = True
+        except Exception as e:
+            last = e
+            print("LLM error (%s / %s): %s" % (p, mdl, e), flush=True)
+    if empty:
+        return ""
+    raise last
+
+
+_OR_VISION = {"t": 0, "ids": []}
+
+
+def or_vision_models():
+    """Бесплатные модели OpenRouter, которые принимают картинки (список берётся с сайта, он часто меняется)."""
+    if OR_VISION_MODEL:
+        return [OR_VISION_MODEL]
+    now = time.time()
+    if _OR_VISION["ids"] and now - _OR_VISION["t"] < 3600:
+        return _OR_VISION["ids"]
+    ids = []
+    try:
+        data = json.loads(_get("https://openrouter.ai/api/v1/models")[0]).get("data", [])
+        for m in data:
+            mid = str(m.get("id", ""))
+            if mid.endswith(":free") and "image" in ((m.get("architecture") or {}).get("input_modalities") or []):
+                ids.append(mid)
+    except Exception as e:
+        print("OpenRouter models error:", e, flush=True)
+    _OR_VISION["t"] = now
+    _OR_VISION["ids"] = ids[:3]
+    return _OR_VISION["ids"]
 
 
 def strip_think(text):
@@ -742,17 +820,13 @@ def strip_think(text):
 
 
 def llm_small(messages, temperature=0.3, max_tokens=300):
-    """Лёгкая модель (с коротким рассуждением); если она недоступна, откатываемся на основную."""
+    """Лёгкая модель для названий чатов и памяти (с коротким рассуждением); при сбое падает на основную."""
     mt = max(max_tokens, 600)
     extra = {"reasoning_effort": "low"}
-    try:
-        r = llm(messages, temperature=temperature, model=SMALL_MODEL, max_tokens=mt, extra=extra)
-        if r.strip():
-            return r
-    except Exception:
-        pass
+    r = llm(messages, temperature=temperature, max_tokens=mt, extra=extra, role="small")
+    if r.strip():
+        return r
     return llm(messages, temperature=temperature, max_tokens=mt, extra=extra)
-
 
 
 # =====================================================================
@@ -3802,7 +3876,8 @@ def home():
 @app.route('/health')
 def health():
     # Только состояние настроек (без секретов): помогает понять, что подключено
-    return 'ok | accounts=%s | email=%s' % (
+    return 'ok | ai=%s | accounts=%s | email=%s' % (
+        '+'.join(_provider_order()) or 'НЕТ КЛЮЧА',
         'firestore' if fs_enabled() else 'file (сотрётся при перезапуске на бесплатном Render)',
         'firebase-link' if fb_enabled() else ('brevo/smtp' if smtp_configured() else 'нет (код только в логах)'))
 
@@ -3822,20 +3897,25 @@ def describe_image():
     msgs = [{"role": "user", "content": [
         {"type": "text", "text": prompt},
         {"type": "image_url", "image_url": {"url": image}}]}]
-    models = []
-    for mdl in (VISION_MODEL, "qwen/qwen3.8-27b"):
-        if mdl and mdl not in models:
-            models.append(mdl)
+    cands = []
+    for p in _provider_order(None):
+        if p == "groq":
+            for mdl in (VISION_MODEL, "qwen/qwen3.8-27b"):
+                if (p, mdl) not in cands:
+                    cands.append((p, mdl))
+        else:
+            for mdl in or_vision_models():
+                cands.append((p, mdl))
     last = ""
-    for mdl in models:
-        for extra in ({"reasoning_effort": "none"}, None):
+    for p, mdl in cands:
+        for extra in ([{"reasoning_effort": "none"}, None] if p == "groq" else [None]):
             try:
-                desc = strip_think(llm(msgs, temperature=0.2, model=mdl, max_tokens=1500, extra=extra))
+                desc = strip_think(_chat(p, mdl, msgs, 0.2, 1500, extra))
                 if desc:
                     return jsonify({"desc": desc[:3000]})
             except Exception as e:
                 last = str(e)
-                print("Vision error (%s): %s" % (mdl, e), flush=True)
+                print("Vision error (%s / %s): %s" % (p, mdl, e), flush=True)
     return fail(data, "Не удалось разобрать картинку: " + last[:160], "Couldn't analyze the image: " + last[:160], 500)
 
 
