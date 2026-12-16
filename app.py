@@ -59,6 +59,11 @@ FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "")
 DB_EMAIL = os.environ.get("DB_EMAIL", "")        # служебный пользователь Firebase, от имени которого сервер пишет в Firestore
 DB_PASSWORD = os.environ.get("DB_PASSWORD", "")
 
+# Поддержка: куда пересылать сообщения (достаточно любого из вариантов; все сообщения ещё и сохраняются)
+SUPPORT_EMAIL = os.environ.get("SUPPORT_EMAIL", "")            # почта, куда придёт письмо (нужен Brevo или SMTP)
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")  # или сообщение в Telegram от своего бота
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+
 CODE_TTL = 600          # код живёт 10 минут
 RESEND_COOLDOWN = 30    # повторная отправка не чаще раза в 30 секунд
 MAX_CODE_TRIES = 5
@@ -421,7 +426,7 @@ def fb_fail(data, e):
     if c.startswith("TOO_MANY_ATTEMPTS"):
         return fail(data, "Слишком много попыток. Подожди немного.", "Too many attempts. Wait a bit.", 429)
     if c.startswith(("EMAIL_EXISTS", "INVALID_LOGIN_CREDENTIALS", "INVALID_PASSWORD", "EMAIL_NOT_FOUND")):
-        return fail(data, "Эта почта уже занята с другим паролем. Используй другую почту.", "This email is already used with another password. Use another email.", 409)
+        return fail(data, "Эта почта уже зарегистрирована с другим паролем. Нажми «Вход», а если не помнишь пароль, там есть «Не помню пароль».", "This email is already registered with another password. Use «Log in»; if you forgot it, use «I forgot my password».", 409)
     if c.startswith("OPERATION_NOT_ALLOWED"):
         return fail(data, "В Firebase выключен вход по почте. Включи: Authentication → Sign-in method → Email/Password.", "Email sign-in is disabled in Firebase. Enable Authentication → Sign-in method → Email/Password.", 500)
     if c.startswith("CONFIGURATION_NOT_FOUND"):
@@ -460,6 +465,48 @@ def fb_verify(data):
     if not ok:
         return fail(data, "Почта ещё не подтверждена. Открой письмо и нажми на ссылку (проверь «Спам»).", "Email is not verified yet. Open the email and click the link (check Spam).", 400)
     return issue_session(email)
+
+
+def fb_login(data, email, password):
+    """Вход: Firebase проверяет пароль и подтверждение почты (он главный). Наша база хранит только профиль,
+    поэтому если запись потерялась (перезапуск сервера), аккаунт восстанавливается при входе."""
+    now = time.time()
+    f = FAILS.get(email)
+    if f and f[0] >= 8 and now < f[1]:
+        return fail(data, "Слишком много неверных попыток. Попробуй через несколько минут.", "Too many wrong attempts. Try again in a few minutes.", 429)
+    with DB_LOCK:
+        user = load_db()["users"].get(email)
+    try:
+        r = fb_call("accounts:signInWithPassword", {"email": email, "password": password, "returnSecureToken": True})
+    except FirebaseError as e:
+        if e.code.startswith(("EMAIL_NOT_FOUND", "INVALID_LOGIN_CREDENTIALS", "INVALID_PASSWORD")):
+            FAILS[email] = [(f[0] if f else 0) + 1, now + 600]
+            if user:
+                return fail(data, "Неверный пароль.", "Wrong password.", 401)
+            return fail(data, "Аккаунт не существует. Сначала зарегистрируйся.", "Account does not exist. Please sign up first.", 404)
+        return fb_fail(data, e)
+    FAILS.pop(email, None)
+    try:
+        verified = fb_verified(r["idToken"])
+    except FirebaseError as e:
+        return fb_fail(data, e)
+    with DB_LOCK:
+        db = load_db()
+        u = db["users"].get(email)
+        if not u:
+            u = {"uid": secrets.token_hex(6), "email": email, "nick": email.split("@")[0][:30], "pronouns": "",
+                 "about": "", "avatar": "", "created": now, "last_active": now}
+            db["users"][email] = u
+        u["pw"] = hash_pw(password)
+        u["verified"] = bool(verified)
+        save_db(db)
+    if verified:
+        return issue_session(email)
+    try:
+        fb_call("accounts:sendOobCode", {"requestType": "VERIFY_EMAIL", "idToken": r["idToken"]})
+    except FirebaseError as e:
+        return fb_fail(data, e)
+    return jsonify({"ok": True, "mode": "link"})
 
 
 def fb_resend(data):
@@ -534,6 +581,8 @@ def api_login_start():
         return fail(data, "Нужно принять условия.", "You must accept the terms.")
     if not EMAIL_RE.match(email):
         return fail(data, "Введи корректную почту.", "Enter a valid email.")
+    if fb_enabled():
+        return fb_login(data, email, password)
     with DB_LOCK:
         user = load_db()["users"].get(email)
     if not user:
@@ -658,6 +707,172 @@ def api_logout():
             if db["sessions"].pop(th, None) is not None:
                 save_db(db)
     return jsonify({"ok": True})
+
+
+# ---------- Сброс пароля ----------
+RESET_LAST = {}
+
+
+def _oob_from(text):
+    t = (text or "").strip()
+    m = re.search(r"[?&]oobCode=([^&\s#]+)", t)
+    return urllib.parse.unquote(m.group(1)) if m else t
+
+
+@app.route('/api/reset/start', methods=['POST'])
+def api_reset_start():
+    data = request.get_json(force=True, silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    if not EMAIL_RE.match(email):
+        return fail(data, "Введи корректную почту.", "Enter a valid email.")
+    now = time.time()
+    if now - RESET_LAST.get(email, 0) < 30:
+        return fail(data, "Подожди 30 секунд перед повторной отправкой.", "Wait 30 seconds before resending.", 429)
+    RESET_LAST[email] = now
+    if fb_enabled():
+        try:
+            fb_call("accounts:sendOobCode", {"requestType": "PASSWORD_RESET", "email": email})
+        except FirebaseError as e:
+            if not e.code.startswith("EMAIL_NOT_FOUND"):   # не раскрываем, есть ли такая почта
+                return fb_fail(data, e)
+        return jsonify({"ok": True, "mode": "link"})
+    with DB_LOCK:
+        user = load_db()["users"].get(email)
+    if not user:
+        return jsonify({"ok": True, "mode": "code"})
+    resp = start_flow(data, email, "reset", None)
+    if isinstance(resp, tuple):
+        return resp
+    d = resp.get_json()
+    d["mode"] = "code"
+    return jsonify(d)
+
+
+@app.route('/api/reset/confirm', methods=['POST'])
+def api_reset_confirm():
+    data = request.get_json(force=True, silent=True) or {}
+    password = data.get("password") or ""
+    if not re.fullmatch(r"[\x21-\x7E]{8,100}", password):
+        return fail(data, "Пароль только латиницей (буквы, цифры, символы), без пробелов, от 8 символов.", "Password: Latin letters, digits and symbols only, no spaces, 8+ characters.")
+    if fb_enabled():
+        try:
+            r = fb_call("accounts:resetPassword", {"oobCode": _oob_from(data.get("code")), "newPassword": password})
+        except FirebaseError as e:
+            if e.code.startswith(("INVALID_OOB_CODE", "EXPIRED_OOB_CODE")):
+                return fail(data, "Ссылка или код недействительны либо устарели. Запроси новое письмо.", "The link or code is invalid or expired. Request a new email.")
+            return fb_fail(data, e)
+        email = (r.get("email") or "").strip().lower()
+    else:
+        email = (data.get("email") or "").strip().lower()
+        code = (data.get("code") or "").strip()
+        now = time.time()
+        with PENDING_LOCK:
+            p = PENDING.get(email)
+            if not p or p["purpose"] != "reset" or now > p["exp"]:
+                PENDING.pop(email, None)
+                return fail(data, "Код истёк. Запроси новый.", "The code has expired. Request a new one.")
+            p["tries"] += 1
+            if p["tries"] > MAX_CODE_TRIES:
+                PENDING.pop(email, None)
+                return fail(data, "Слишком много попыток. Запроси новый код.", "Too many attempts. Request a new code.", 429)
+            if not hmac.compare_digest(p["code"], code):
+                return fail(data, "Неверный код.", "Wrong code.")
+            PENDING.pop(email, None)
+    with DB_LOCK:
+        db = load_db()
+        u = db["users"].get(email)
+        if u:
+            u["pw"] = hash_pw(password)
+            u["verified"] = True
+        db["sessions"] = {k: v for k, v in db["sessions"].items() if v.get("email") != email}
+        save_db(db)
+    FAILS.pop(email, None)
+    return jsonify({"ok": True})
+
+
+# ---------- Поддержка ----------
+SUPPORT_RL = {}
+
+
+def _client_ip():
+    return (request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote_addr or "?")
+
+
+def _send_plain_mail(to, subject, text, reply_to=None):
+    if BREVO_API_KEY and BREVO_SENDER:
+        payload = {"sender": {"name": "Wicked", "email": BREVO_SENDER}, "to": [{"email": to}], "subject": subject, "textContent": text}
+        if reply_to:
+            payload["replyTo"] = {"email": reply_to}
+        req = urllib.request.Request("https://api.brevo.com/v3/smtp/email", data=json.dumps(payload).encode("utf-8"),
+                                     headers={"api-key": BREVO_API_KEY, "Content-Type": "application/json", "Accept": "application/json"})
+        urllib.request.urlopen(req, timeout=15).read()
+        return True
+    if SMTP_HOST and SMTP_USER and SMTP_PASS:
+        msg = EmailMessage()
+        msg["Subject"], msg["From"], msg["To"] = subject, SMTP_FROM, to
+        if reply_to:
+            msg["Reply-To"] = reply_to
+        msg.set_content(text)
+        ctx = ssl.create_default_context()
+        if SMTP_PORT == 465:
+            sm = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=15, context=ctx)
+        else:
+            sm = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15)
+            sm.ehlo(); sm.starttls(context=ctx); sm.ehlo()
+        try:
+            sm.login(SMTP_USER, SMTP_PASS)
+            sm.send_message(msg)
+        finally:
+            try:
+                sm.quit()
+            except Exception:
+                pass
+        return True
+    return False
+
+
+@app.route('/api/support', methods=['POST'])
+def api_support():
+    data = request.get_json(force=True, silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    nick = (data.get("nick") or "").strip()[:30]
+    message = (data.get("message") or "").strip()[:2000]
+    if not EMAIL_RE.match(email) or not nick or len(message) < 5:
+        return fail(data, "Заполни почту, ник и описание проблемы (от 5 символов).", "Fill in your email, nickname and the problem (5+ characters).")
+    ip, now = _client_ip(), time.time()
+    hits = [t0 for t0 in SUPPORT_RL.get(ip, []) if now - t0 < 3600]
+    if len(hits) >= 5:
+        return fail(data, "Слишком много сообщений. Попробуй позже.", "Too many messages. Try again later.", 429)
+    SUPPORT_RL[ip] = hits + [now]
+    text = "Поддержка Викед\nПочта: %s\nНик: %s\nIP: %s\n\n%s" % (email, nick, ip, message)
+    delivered = False
+    if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+        try:
+            req = urllib.request.Request("https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/sendMessage",
+                                         data=json.dumps({"chat_id": TELEGRAM_CHAT_ID, "text": text[:4000]}).encode("utf-8"),
+                                         headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=15).read()
+            delivered = True
+        except Exception as e:
+            print("Telegram support error:", e, flush=True)
+    if SUPPORT_EMAIL:
+        try:
+            delivered = _send_plain_mail(SUPPORT_EMAIL, "Викед: поддержка от " + nick, text, reply_to=email) or delivered
+        except Exception as e:
+            print("Support email error:", e, flush=True)
+    stored = False
+    rec = json.dumps({"ts": now, "email": email, "nick": nick, "ip": ip, "message": message}, ensure_ascii=False)
+    try:
+        if fs_enabled():
+            fs_req("PATCH", "support/%d-%s" % (int(now), secrets.token_hex(3)), {"fields": {"data": {"stringValue": rec}}})
+        else:
+            with open(os.path.join(DATA_DIR, "support.jsonl"), "a", encoding="utf-8") as fh:
+                fh.write(rec + "\n")
+        stored = True
+    except Exception as e:
+        print("Support store error:", e, flush=True)
+    print("[SUPPORT] " + rec, flush=True)
+    return jsonify({"ok": True, "delivered": delivered, "stored": stored})
 
 
 def remove_user(email):
@@ -1327,6 +1542,8 @@ HTML_PAGE = r"""
         .sources-panel { display: none; flex-direction: column; gap: 8px; margin: 0 0 6px; padding: 8px 10px; background: var(--hover); border-radius: 10px; font-size: 12px; max-width: 100%; }
         .sources-panel a { color: var(--accent); font-weight: 600; text-decoration: none; word-break: break-word; }
         .sources-panel .su { color: var(--muted); word-break: break-all; }
+        #reset-page, #support-page { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: var(--bg); color: var(--text); z-index: 98; display: none; overflow-y: auto; padding: 20px; }
+        #reset-page.open, #support-page.open { display: flex; }
     </style>
 </head>
 <body>
@@ -1499,6 +1716,7 @@ HTML_PAGE = r"""
                             <label class="check-row"><input type="checkbox" id="about-share"><span data-i18n="about_share">Показывать Викеду: он будет обращаться к тебе с учётом этого описания. Без галочки это просто твоя заметка.</span></label>
                         </div>
                         <div class="sp-card">
+                            <button class="opt-btn" style="flex:none;" onclick="openSupport()" data-i18n="sp_btn">Написать в поддержку</button>
                             <button class="opt-btn" style="flex:none;" onclick="logout()" data-i18n="a_logout">Выйти из аккаунта</button>
                             <button class="danger-btn" onclick="openDeleteConfirm()" data-i18n="del_acc">Удалить аккаунт</button>
                             <div class="opt-desc" data-i18n="del_acc_desc">Удалит аккаунт, все чаты, память и настройки.</div>
@@ -1626,6 +1844,8 @@ HTML_PAGE = r"""
             <button class="opt-btn active" id="auth-submit" style="flex:none;" onclick="authSubmit()"></button>
             <button class="opt-btn" id="auth-resend" style="flex:none; display:none;" onclick="authResend()" data-i18n="a_resend">Отправить код ещё раз</button>
             <button class="opt-btn" id="auth-back" style="flex:none; display:none;" onclick="authBack()" data-i18n="a_back">← Назад</button>
+            <button class="opt-btn" id="auth-forgot" style="flex:none; display:none;" onclick="openReset()" data-i18n="a_forgot">Не помню пароль</button>
+            <div class="auth-info" style="text-align:center;"><a href="#" onclick="openSupport(); return false;" style="color:var(--accent);" data-i18n="sp_link">Нужна помощь? Написать в поддержку</a></div>
         </div>
     </div>
 
@@ -1665,6 +1885,42 @@ HTML_PAGE = r"""
     <div id="photo-viewer" onclick="closeViewer()">
         <img id="pv-img" alt="">
         <button class="opt-btn" id="pv-edit" style="flex:none; margin-top:16px; width:220px;" onclick="event.stopPropagation(); editFromViewer()" data-i18n="av_edit">✎ Изменить фото</button>
+    </div>
+
+    <!-- Сброс пароля -->
+    <div id="reset-page">
+        <div class="auth-card">
+            <div class="welcome-title" data-i18n="rs_title">Сброс пароля</div>
+            <div id="rs-1" style="display:flex; flex-direction:column; gap:12px;">
+                <div class="auth-info" data-i18n="rs_info1">Введи почту аккаунта. Мы отправим письмо для сброса пароля.</div>
+                <input type="email" id="rs-email" class="text-field" placeholder="Email" data-i18n-ph="a_email_ph" autocomplete="email" autocapitalize="none">
+                <div class="auth-err" id="rs-err1"></div>
+                <button class="opt-btn active" style="flex:none;" onclick="rsSend()" data-i18n="rs_send">Отправить письмо</button>
+            </div>
+            <div id="rs-2" style="display:none; flex-direction:column; gap:12px;">
+                <div class="auth-info" id="rs-info2"></div>
+                <input type="text" id="rs-code" class="text-field" placeholder="Ссылка или код из письма" data-i18n-ph="rs_code_ph" autocomplete="off" autocapitalize="none">
+                <div class="pass-wrap"><input type="password" id="rs-pass" class="text-field" placeholder="Новый пароль" data-i18n-ph="rs_pass_ph" autocomplete="new-password"><span class="eye" onclick="togglePass('rs-pass', this)"></span></div>
+                <div class="auth-err" id="rs-err2"></div>
+                <button class="opt-btn active" style="flex:none;" onclick="rsConfirm()" data-i18n="rs_save">Сохранить новый пароль</button>
+                <button class="opt-btn" style="flex:none;" onclick="rsStage(1)" data-i18n="a_back">← Назад</button>
+            </div>
+            <button class="opt-btn" style="flex:none;" onclick="closeReset()" data-i18n="cancel">Отмена</button>
+        </div>
+    </div>
+
+    <!-- Поддержка -->
+    <div id="support-page">
+        <div class="auth-card">
+            <div class="welcome-title" data-i18n="sp_title">Поддержка</div>
+            <div class="auth-info" data-i18n="sp_info">Опиши проблему, и сообщение придёт создательнице приложения. Ответ придёт на указанную почту.</div>
+            <input type="email" id="sp-email" class="text-field" placeholder="Твоя почта" data-i18n-ph="sp_email_ph" autocomplete="email" autocapitalize="none">
+            <input type="text" id="sp-nick" class="text-field" maxlength="30" placeholder="Ник" data-i18n-ph="sp_nick_ph" autocomplete="off">
+            <textarea id="sp-msg" class="text-field" style="min-height:130px;" maxlength="2000" placeholder="Опиши проблему" data-i18n-ph="sp_msg_ph"></textarea>
+            <div class="auth-err" id="sp-err"></div>
+            <button class="opt-btn active" style="flex:none;" onclick="supportSend()" data-i18n="sp_send">Отправить</button>
+            <button class="opt-btn" style="flex:none;" onclick="closeSupport()" data-i18n="cancel">Отмена</button>
+        </div>
     </div>
 
     <header>
@@ -1913,6 +2169,28 @@ HTML_PAGE = r"""
         Object.assign(T.en, {
             img_only: 'What is in this picture?', photo_title: 'Photo', img_nocap: '(photo without a caption)', img_attached: 'Image attached', img_looking: 'Wicked is looking at the picture...',
             img_fail: "Couldn't analyze the picture, sent text only.", store_full: 'Browser storage is full: delete old chats.', img_attach_title: 'Attach photo'
+        });
+        Object.assign(T.ru, {
+            a_forgot: 'Не помню пароль', sp_link: 'Нужна помощь? Написать в поддержку', sp_btn: 'Написать в поддержку', sp_title: 'Поддержка',
+            sp_info: 'Опиши проблему, и сообщение придёт создательнице приложения. Ответ придёт на указанную почту.',
+            sp_email_ph: 'Твоя почта', sp_nick_ph: 'Ник', sp_msg_ph: 'Опиши проблему', sp_send: 'Отправить',
+            sp_sent: 'Сообщение отправлено. Спасибо!', sp_need: 'Заполни почту, ник и проблему (от 5 символов).',
+            rs_title: 'Сброс пароля', rs_info1: 'Введи почту аккаунта. Мы отправим письмо для сброса пароля.', rs_send: 'Отправить письмо',
+            rs_info_link: 'Мы отправили письмо на {e}. Открой его: по ссылке можно сразу задать новый пароль. Или скопируй ссылку из письма, вставь сюда и введи новый пароль ниже. Проверь «Спам».',
+            rs_info_code: 'Мы отправили код на {e}. Введи его и новый пароль ниже.',
+            rs_code_ph: 'Ссылка или код из письма', rs_pass_ph: 'Новый пароль (латиница, от 8 символов)', rs_save: 'Сохранить новый пароль',
+            rs_done: 'Пароль изменён. Теперь войди с новым паролем.', rs_fill: 'Заполни все поля.'
+        });
+        Object.assign(T.en, {
+            a_forgot: 'I forgot my password', sp_link: 'Need help? Contact support', sp_btn: 'Contact support', sp_title: 'Support',
+            sp_info: 'Describe the problem and the message will be sent to the creator of the app. The reply will go to the email you enter.',
+            sp_email_ph: 'Your email', sp_nick_ph: 'Nickname', sp_msg_ph: 'Describe the problem', sp_send: 'Send',
+            sp_sent: 'Message sent. Thank you!', sp_need: 'Fill in your email, nickname and the problem (5+ characters).',
+            rs_title: 'Reset password', rs_info1: 'Enter your account email. We will send a password reset email.', rs_send: 'Send email',
+            rs_info_link: 'We sent an email to {e}. Open it: the link lets you set a new password right away. Or copy the link from the email, paste it here and enter the new password below. Check Spam.',
+            rs_info_code: 'We sent a code to {e}. Enter it and the new password below.',
+            rs_code_ph: 'Link or code from the email', rs_pass_ph: 'New password (Latin, 8+ characters)', rs_save: 'Save new password',
+            rs_done: 'Password changed. Now log in with the new password.', rs_fill: 'Fill in all fields.'
         });
         const BOT_LANGS = [
             ['ru', 'Русский'], ['en', 'English'], ['uk', 'Українська'], ['de', 'Deutsch'], ['es', 'Español'], ['fr', 'Français'],
@@ -3406,6 +3684,7 @@ HTML_PAGE = r"""
             const pinfo = $a('auth-pass-info');
             pinfo.style.display = passPage ? '' : 'none';
             pinfo.textContent = t('a_pass_title', { e: authEmail });
+            $a('auth-forgot').style.display = passPage ? '' : 'none';
             document.querySelectorAll('.auth-acc').forEach(el => { el.style.display = (form && !passPage) ? '' : 'none'; });
             $a('auth-codebox').style.display = form ? 'none' : 'flex';
             $a('auth-resend').style.display = form ? 'none' : '';
@@ -3768,7 +4047,7 @@ HTML_PAGE = r"""
         const EYE_OFF = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/><path d="M3 3l18 18"/></svg>';
         document.querySelectorAll('.eye').forEach(e => { e.innerHTML = EYE_OPEN; });
         // Пароль: только латиница/цифры/символы. Код-пароль: только цифры.
-        ['auth-pass', 'delete-pass'].forEach(id => document.getElementById(id).addEventListener('input', function () {
+        ['auth-pass', 'delete-pass', 'rs-pass'].forEach(id => document.getElementById(id).addEventListener('input', function () {
             const v = this.value.replace(/[^\x21-\x7E]/g, '');
             if (v !== this.value) this.value = v;
         }));
@@ -3847,6 +4126,74 @@ HTML_PAGE = r"""
             if (w.parentNode) w.parentNode.removeChild(w);
             busy = false;
             setSendBtn();
+        }
+
+        // ----- Сброс пароля -----
+        let rsMode = 'link', rsEmail = '';
+        function rsStage(n) {
+            document.getElementById('rs-1').style.display = n === 1 ? 'flex' : 'none';
+            document.getElementById('rs-2').style.display = n === 2 ? 'flex' : 'none';
+        }
+        function openReset() {
+            document.getElementById('rs-email').value = authEmail || '';
+            document.getElementById('rs-err1').textContent = '';
+            document.getElementById('rs-err2').textContent = '';
+            document.getElementById('rs-code').value = '';
+            document.getElementById('rs-pass').value = '';
+            rsStage(1);
+            document.getElementById('reset-page').classList.add('open');
+        }
+        function closeReset() { document.getElementById('reset-page').classList.remove('open'); }
+        async function rsSend() {
+            const err = document.getElementById('rs-err1');
+            err.textContent = '';
+            const email = document.getElementById('rs-email').value.trim().toLowerCase();
+            if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email)) { err.textContent = t('a_bad_email'); return; }
+            const r = await apiPost('/api/reset/start', { email: email });
+            if (!r.ok) { err.textContent = r.data.error || t('net_err'); return; }
+            rsEmail = email;
+            rsMode = r.data.mode || 'link';
+            document.getElementById('rs-info2').textContent = t(rsMode === 'code' ? 'rs_info_code' : 'rs_info_link', { e: email });
+            document.getElementById('rs-code').placeholder = t('rs_code_ph');
+            rsStage(2);
+        }
+        async function rsConfirm() {
+            const err = document.getElementById('rs-err2');
+            err.textContent = '';
+            const code = document.getElementById('rs-code').value.trim();
+            const pass = document.getElementById('rs-pass').value;
+            if (!code || !pass) { err.textContent = t('rs_fill'); return; }
+            if (pass.length < 8) { err.textContent = t('a_short_pass'); return; }
+            if (!/^[\x21-\x7E]+$/.test(pass)) { err.textContent = t('a_latin_err'); return; }
+            const r = await apiPost('/api/reset/confirm', { email: rsEmail, code: code, password: pass });
+            if (!r.ok) { err.textContent = r.data.error || t('net_err'); return; }
+            closeReset();
+            showToast(t('rs_done'), 4000);
+            authMode = 'login'; authStep = 'form'; authEmail = rsEmail; authPassPage = true;
+            document.getElementById('auth-pass').value = '';
+            renderAuth();
+        }
+
+        // ----- Поддержка -----
+        function openSupport() {
+            document.getElementById('sp-email').value = (SESSION && SESSION.email) || authEmail || '';
+            document.getElementById('sp-nick').value = settings.name || '';
+            document.getElementById('sp-msg').value = '';
+            document.getElementById('sp-err').textContent = '';
+            document.getElementById('support-page').classList.add('open');
+        }
+        function closeSupport() { document.getElementById('support-page').classList.remove('open'); }
+        async function supportSend() {
+            const err = document.getElementById('sp-err');
+            err.textContent = '';
+            const email = document.getElementById('sp-email').value.trim().toLowerCase();
+            const nick = document.getElementById('sp-nick').value.trim();
+            const msg = document.getElementById('sp-msg').value.trim();
+            if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email) || !nick || msg.length < 5) { err.textContent = t('sp_need'); return; }
+            const r = await apiPost('/api/support', { email: email, nick: nick, message: msg });
+            if (!r.ok) { err.textContent = r.data.error || t('net_err'); return; }
+            closeSupport();
+            showToast(t('sp_sent'), 4000);
         }
 
         // При каждом запуске открывается новый пустой чат, а прошлые остаются в меню чатов
