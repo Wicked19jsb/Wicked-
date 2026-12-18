@@ -483,7 +483,8 @@ def fb_login(data, email, password):
             FAILS[email] = [(f[0] if f else 0) + 1, now + 600]
             if user:
                 return fail(data, "Неверный пароль.", "Wrong password.", 401)
-            return fail(data, "Аккаунт не существует. Сначала зарегистрируйся.", "Account does not exist. Please sign up first.", 404)
+            return fail(data, "Такого аккаунта нет или пароль неверный. Если ты уже регистрировалась, проверь пароль или нажми «Не помню пароль»; если ещё нет, зарегистрируйся.",
+                        "No such account or the password is wrong. If you already signed up, check the password or use «I forgot my password»; otherwise sign up first.", 404)
         return fb_fail(data, e)
     FAILS.pop(email, None)
     try:
@@ -1544,6 +1545,9 @@ HTML_PAGE = r"""
         .sources-panel .su { color: var(--muted); word-break: break-all; }
         #reset-page, #support-page { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: var(--bg); color: var(--text); z-index: 98; display: none; overflow-y: auto; padding: 20px; }
         #reset-page.open, #support-page.open { display: flex; }
+        .attach-btn.listening { color: var(--danger); animation: micPulse 1s ease-in-out infinite; }
+        @keyframes micPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+        .speak-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vertical-align: middle; }
     </style>
 </head>
 <body>
@@ -1757,6 +1761,21 @@ HTML_PAGE = r"""
                             <select id="bot-lang" class="text-field"></select>
                             <div class="opt-desc" data-i18n="bot_lang_desc">На этом языке Викед будет отвечать тебе.</div>
                         </div>
+                        <div class="sp-card">
+                            <div class="section-title" data-i18n="v_title">Голос Викеда</div>
+                            <div class="opt-desc" id="v-unsupported" style="display:none;" data-i18n="v_unsupported">Озвучка не поддерживается этим браузером.</div>
+                            <div id="v-box" style="display:flex; flex-direction:column; gap:10px;">
+                                <label class="check-row"><input type="checkbox" id="v-auto"><span data-i18n="v_auto">Озвучивать ответы автоматически</span></label>
+                                <div class="sub-label" data-i18n="v_voice">Голос</div>
+                                <select id="v-name" class="text-field"></select>
+                                <div class="sub-label" data-i18n="v_rate">Скорость</div>
+                                <div class="fs-row"><input type="range" id="v-rate" min="0.6" max="1.6" step="0.05" value="1"><span class="fs-val" id="v-rate-val">1.0</span></div>
+                                <div class="sub-label" data-i18n="v_pitch">Высота</div>
+                                <div class="fs-row"><input type="range" id="v-pitch" min="0.6" max="1.6" step="0.05" value="1"><span class="fs-val" id="v-pitch-val">1.0</span></div>
+                                <button class="opt-btn" style="flex:none;" onclick="voiceTest()" data-i18n="v_test">Проверить голос</button>
+                                <div class="opt-desc" data-i18n="v_hint">Голоса берутся с твоего устройства: бесплатно и без интернета. Если звучит плохо, установи другой голос в настройках телефона (Синтез речи Google).</div>
+                            </div>
+                        </div>
                     </div>
 
                     <div class="opt-desc" style="text-align:center;" data-i18n="foot">Изменения вступят в силу только после нажатия ✓. Если выйти через ✖, они не сохранятся.</div>
@@ -1966,6 +1985,9 @@ HTML_PAGE = r"""
         </button>
         <input type="text" id="text-input" placeholder="Сообщение..." data-i18n-ph="input_ph" autocomplete="off" enterkeyhint="send">
         <!-- mousedown preventDefault: кнопка не забирает фокус, клавиатура остаётся открытой -->
+        <button class="attach-btn" id="mic-btn" style="display:none;" onmousedown="event.preventDefault()" onclick="toggleMic()" title="Голосовой ввод" data-i18n-title="mic_title">
+            <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+        </button>
         <button class="send-btn" id="send-btn" onmousedown="event.preventDefault()" onclick="onSendClick()">
             <svg class="ic-send" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
                 <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
@@ -2171,6 +2193,10 @@ HTML_PAGE = r"""
             img_fail: "Couldn't analyze the picture, sent text only.", store_full: 'Browser storage is full: delete old chats.', img_attach_title: 'Attach photo'
         });
         Object.assign(T.ru, {
+            v_title: 'Голос Викеда', v_auto: 'Озвучивать ответы автоматически', v_voice: 'Голос', v_rate: 'Скорость', v_pitch: 'Высота',
+            v_test: 'Проверить голос', v_test_text: 'Привет! Я Викед. Вот так звучит мой голос.', v_auto_choice: 'Автовыбор',
+            v_unsupported: 'Озвучка не поддерживается этим браузером.', v_speak: 'Озвучить', mic_title: 'Голосовой ввод', mic_err: 'Не удалось включить микрофон. Разреши доступ к микрофону.',
+            v_hint: 'Голоса берутся с твоего устройства: бесплатно и без интернета. Если звучит плохо, установи другой голос в настройках телефона (Синтез речи Google).',
             a_forgot: 'Не помню пароль', sp_link: 'Нужна помощь? Написать в поддержку', sp_btn: 'Написать в поддержку', sp_title: 'Поддержка',
             sp_info: 'Опиши проблему, и сообщение придёт создательнице приложения. Ответ придёт на указанную почту.',
             sp_email_ph: 'Твоя почта', sp_nick_ph: 'Ник', sp_msg_ph: 'Опиши проблему', sp_send: 'Отправить',
@@ -2182,6 +2208,10 @@ HTML_PAGE = r"""
             rs_done: 'Пароль изменён. Теперь войди с новым паролем.', rs_fill: 'Заполни все поля.'
         });
         Object.assign(T.en, {
+            v_title: "Wicked's voice", v_auto: 'Read replies aloud automatically', v_voice: 'Voice', v_rate: 'Speed', v_pitch: 'Pitch',
+            v_test: 'Test voice', v_test_text: "Hi! I'm Wicked. This is how my voice sounds.", v_auto_choice: 'Auto',
+            v_unsupported: 'Speech is not supported by this browser.', v_speak: 'Read aloud', mic_title: 'Voice input', mic_err: "Couldn't start the microphone. Allow microphone access.",
+            v_hint: 'Voices come from your device: free and offline. If it sounds bad, install another voice in your phone settings (Google Speech Services).',
             a_forgot: 'I forgot my password', sp_link: 'Need help? Contact support', sp_btn: 'Contact support', sp_title: 'Support',
             sp_info: 'Describe the problem and the message will be sent to the creator of the app. The reply will go to the email you enter.',
             sp_email_ph: 'Your email', sp_nick_ph: 'Nickname', sp_msg_ph: 'Describe the problem', sp_send: 'Send',
@@ -2370,7 +2400,7 @@ HTML_PAGE = r"""
         };
         function defaultSettings() {
             return { name: '', theme: 'dark', animate: true, fontSize: 15, uiScale: 70, lang: 'ru', botLang: 'ru',
-                showTime: true, pronouns: '', about: '', aboutShare: true, avatar: '', autodel: 0, protocol: DEFAULT_PROTO.ru,
+                showTime: true, pronouns: '', about: '', aboutShare: true, avatar: '', autodel: 0, voice: { auto: false, name: '', rate: 1, pitch: 1 }, protocol: DEFAULT_PROTO.ru,
                 bg: { on: false, bright: 100, blur: 0 },
                 custom: { dark: { bg: null, accent: null }, light: { bg: null, accent: null } } };
         }
@@ -2389,6 +2419,7 @@ HTML_PAGE = r"""
                 if (typeof s.avatar === 'string' && s.avatar.indexOf('data:image/') === 0 && s.avatar.length < 300000) settings.avatar = s.avatar;
                 if (typeof s.about === 'string') settings.about = s.about.slice(0, 300);
                 if (typeof s.autodel === 'number' && s.autodel >= 0 && s.autodel <= 32) settings.autodel = Math.round(s.autodel);
+                if (s.voice && typeof s.voice === 'object') settings.voice = { auto: !!s.voice.auto, name: String(s.voice.name || ''), rate: Math.min(1.6, Math.max(0.6, +s.voice.rate || 1)), pitch: Math.min(1.6, Math.max(0.6, +s.voice.pitch || 1)) };
                 if (typeof s.protocol === 'string') settings.protocol = s.protocol.slice(0, 1500);
                 if (s.bg && typeof s.bg === 'object') settings.bg = { on: !!s.bg.on, bright: Math.min(100, Math.max(20, +s.bg.bright || 100)), blur: Math.min(20, Math.max(0, +s.bg.blur || 0)) };
                 if (typeof s.uiScale === 'number') settings.uiScale = Math.min(110, Math.max(50, Math.round(s.uiScale)));
@@ -2492,6 +2523,7 @@ HTML_PAGE = r"""
             document.getElementById('sc-range').value = draft.uiScale;
             document.getElementById('sc-val').textContent = draft.uiScale + '%';
             document.getElementById('fs-val').textContent = draft.fontSize + ' px';
+            renderVoiceUi();
             const ao = draft.autodel > 0;
             const arng = document.getElementById('auto-range');
             document.getElementById('auto-on').checked = ao;
@@ -2585,7 +2617,7 @@ HTML_PAGE = r"""
         (function () {
             const sel = document.getElementById('bot-lang');
             BOT_LANGS.forEach(x => { const o = document.createElement('option'); o.value = x[0]; o.textContent = x[1]; sel.appendChild(o); });
-            sel.addEventListener('change', () => { draft.botLang = sel.value; });
+            sel.addEventListener('change', () => { draft.botLang = sel.value; renderVoiceUi(); });
         })();
         function setAnimate(v) {
             draft.animate = v;
@@ -3159,6 +3191,7 @@ HTML_PAGE = r"""
             }
 
             const currentChat = activeChat();
+            stopSpeak();
             const historyBefore = getChatHistoryText(currentChat);
             const rp = replyTo ? { text: replyTo.text, who: replyTo.who } : null;
             const imgFull = pendingImg ? pendingImg.full : null;
@@ -3238,6 +3271,7 @@ HTML_PAGE = r"""
                     saveDB();
                     if (db.activeId === currentChat.id) {
                         renderMessage(newBotMsg, currentChat.messages.length - 1, true);
+                        if (settings.voice && settings.voice.auto) speakMessage(newBotMsg, data.reply);
                     }
                     ok = data.status !== 'Ошибка';
                 }
@@ -3463,6 +3497,15 @@ HTML_PAGE = r"""
 
                 controls.appendChild(regen);
                 controls.appendChild(copyBtn);
+                if ('speechSynthesis' in window) {
+                    const speakBtn = document.createElement('span');
+                    speakBtn.className = 'speak-btn';
+                    speakBtn.title = t('v_speak');
+                    speakBtn.style.cssText = 'margin-left:5px;';
+                    speakBtn.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg>';
+                    speakBtn.addEventListener('click', () => { if (speakingMsg === msg) stopSpeak(); else speakMessage(msg, getText(msg)); });
+                    controls.appendChild(speakBtn);
+                }
             }
             return controls;
         }
@@ -4194,6 +4237,124 @@ HTML_PAGE = r"""
             if (!r.ok) { err.textContent = r.data.error || t('net_err'); return; }
             closeSupport();
             showToast(t('sp_sent'), 4000);
+        }
+
+        // =====================================================
+        //   ГОЛОС: озвучка ответов (голоса устройства) и голосовой ввод
+        // =====================================================
+        const VOICE_LANG = { ru: 'ru-RU', en: 'en-US', uk: 'uk-UA', de: 'de-DE', es: 'es-ES', fr: 'fr-FR', it: 'it-IT', pt: 'pt-PT', tr: 'tr-TR', zh: 'zh-CN', ja: 'ja-JP', ko: 'ko-KR', ar: 'ar-SA' };
+        var speakingMsg = null;
+        const hasTTS = 'speechSynthesis' in window;
+        function allVoices() { return hasTTS ? (window.speechSynthesis.getVoices() || []) : []; }
+        function voicesFor(lang) {
+            const all = allVoices();
+            const pref = all.filter(v => (v.lang || '').toLowerCase().replace('_', '-').indexOf(lang) === 0);
+            return pref.length ? pref : all;
+        }
+        function renderVoiceUi() {
+            const box = document.getElementById('v-box');
+            if (!box) return;
+            document.getElementById('v-unsupported').style.display = hasTTS ? 'none' : '';
+            box.style.display = hasTTS ? 'flex' : 'none';
+            if (!hasTTS) return;
+            const v = draft.voice || (draft.voice = { auto: false, name: '', rate: 1, pitch: 1 });
+            document.getElementById('v-auto').checked = !!v.auto;
+            document.getElementById('v-rate').value = v.rate;
+            document.getElementById('v-pitch').value = v.pitch;
+            document.getElementById('v-rate-val').textContent = (+v.rate).toFixed(1);
+            document.getElementById('v-pitch-val').textContent = (+v.pitch).toFixed(1);
+            const sel = document.getElementById('v-name');
+            sel.innerHTML = '';
+            const o0 = document.createElement('option');
+            o0.value = ''; o0.textContent = t('v_auto_choice');
+            sel.appendChild(o0);
+            voicesFor(draft.botLang || 'ru').forEach(vc => {
+                const o = document.createElement('option');
+                o.value = vc.name; o.textContent = vc.name + ' (' + vc.lang + ')';
+                sel.appendChild(o);
+            });
+            sel.value = v.name || '';
+            if (sel.value !== (v.name || '')) sel.value = '';
+        }
+        if (hasTTS) window.speechSynthesis.onvoiceschanged = () => { if (settingsPage.classList.contains('open')) renderVoiceUi(); };
+        document.getElementById('v-auto').addEventListener('change', function () { draft.voice.auto = this.checked; });
+        document.getElementById('v-name').addEventListener('change', function () { draft.voice.name = this.value; });
+        document.getElementById('v-rate').addEventListener('input', function () { draft.voice.rate = parseFloat(this.value); renderVoiceUi(); });
+        document.getElementById('v-pitch').addEventListener('input', function () { draft.voice.pitch = parseFloat(this.value); renderVoiceUi(); });
+
+        // Что читать вслух: без действий в ** **, без тире и значков
+        function speechText(raw) {
+            return buildSegments(raw || '').filter(sg => sg.k !== 'b').map(sg => sg.t).join(' ')
+                .replace(/^\s*[—–-]\s*/gm, '').replace(/[*_`#]/g, '').replace(/\s+/g, ' ').trim();
+        }
+        function speechChunks(text) {
+            const parts = text.match(/[^.!?…\n]+[.!?…]*\s*/g) || [text];
+            const out = [];
+            let cur = '';
+            parts.forEach(p => {
+                if (cur && (cur + p).length > 200) { out.push(cur); cur = p; } else cur += p;
+            });
+            if (cur.trim()) out.push(cur);
+            return out;
+        }
+        function stopSpeak() {
+            speakingMsg = null;
+            if (hasTTS) window.speechSynthesis.cancel();
+        }
+        function speakText(raw, cfg, lang) {
+            if (!hasTTS) return;
+            const text = speechText(raw);
+            window.speechSynthesis.cancel();
+            if (!text) return;
+            cfg = cfg || settings.voice || { name: '', rate: 1, pitch: 1 };
+            lang = lang || settings.botLang || 'ru';
+            const code = VOICE_LANG[lang] || 'ru-RU';
+            const all = allVoices();
+            let voice = cfg.name ? all.find(v => v.name === cfg.name) : null;
+            if (!voice) voice = all.find(v => (v.lang || '').toLowerCase().replace('_', '-').indexOf(lang) === 0) || null;
+            const chunks = speechChunks(text);
+            chunks.forEach((c, i) => {
+                const u = new SpeechSynthesisUtterance(c);
+                u.lang = voice ? voice.lang : code;
+                if (voice) u.voice = voice;
+                u.rate = cfg.rate || 1;
+                u.pitch = cfg.pitch || 1;
+                if (i === chunks.length - 1) { u.onend = () => { speakingMsg = null; }; u.onerror = () => { speakingMsg = null; }; }
+                window.speechSynthesis.speak(u);
+            });
+        }
+        function speakMessage(msg, raw) { speakingMsg = msg; speakText(raw); }
+        function voiceTest() { speakText(t('v_test_text'), draft.voice, draft.botLang); }
+
+        // Голосовой ввод (если браузер умеет распознавать речь)
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        let rec = null, listening = false;
+        const micBtn = document.getElementById('mic-btn');
+        if (SR) micBtn.style.display = 'flex';
+        function toggleMic() {
+            if (!SR) return;
+            if (listening && rec) { rec.stop(); return; }
+            try {
+                rec = new SR();
+                rec.lang = VOICE_LANG[settings.lang] || 'ru-RU';
+                rec.interimResults = true;
+                rec.continuous = false;
+                const base = textInput.value.trim();
+                rec.onresult = e => {
+                    let txt = '';
+                    for (let i = 0; i < e.results.length; i++) txt += e.results[i][0].transcript;
+                    textInput.value = (base ? base + ' ' : '') + txt;
+                };
+                rec.onend = () => { listening = false; micBtn.classList.remove('listening'); textInput.focus(); };
+                rec.onerror = () => { listening = false; micBtn.classList.remove('listening'); showToast(t('mic_err'), 3500); };
+                rec.start();
+                listening = true;
+                micBtn.classList.add('listening');
+            } catch (e) {
+                listening = false;
+                micBtn.classList.remove('listening');
+                showToast(t('mic_err'), 3500);
+            }
         }
 
         // При каждом запуске открывается новый пустой чат, а прошлые остаются в меню чатов
