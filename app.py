@@ -967,7 +967,8 @@ def _chat(provider, model, messages, temperature=0.7, max_tokens=None, extra=Non
             with urllib.request.urlopen(req, timeout=60) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            raise RuntimeError("HTTP %s: %s" % (e.code, e.read().decode("utf-8", errors="ignore")[:300]))
+            ra = e.headers.get("Retry-After") if e.headers else None
+            raise RuntimeError("HTTP %s: %s%s" % (e.code, e.read().decode("utf-8", errors="ignore")[:700], " |retry-after=%s" % ra if ra else ""))
         if "choices" not in data:
             raise RuntimeError("API: " + json.dumps(data.get("error", data), ensure_ascii=False)[:300])
         return data["choices"][0]["message"].get("content") or ""
@@ -978,6 +979,27 @@ def _chat(provider, model, messages, temperature=0.7, max_tokens=None, extra=Non
         if extra and str(e).startswith("HTTP 400"):
             return call(None)   # параметр не поддерживается моделью: пробуем без него
         raise
+
+
+class RateLimit(Exception):
+    def __init__(self, seconds):
+        super().__init__("rate limit")
+        self.seconds = max(1, int(seconds) + 1)
+
+
+def limit_seconds(msg):
+    """Сколько секунд ждать, если провайдер ответил 429. Иначе None."""
+    if not msg.startswith("HTTP 429"):
+        return None
+    m = re.search(r"try again in ((?:\d+(?:\.\d+)?(?:ms|h|m|s))+)", msg)
+    if m:
+        unit = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
+        return sum(float(n) * unit[u] for n, u in re.findall(r"(\d+(?:\.\d+)?)(ms|h|m|s)", m.group(1)))
+    m = re.search(r"X-RateLimit-Reset\D+(\d{13})", msg)
+    if m:
+        return max(1, int(m.group(1)) / 1000 - time.time())
+    m = re.search(r"retry-after=(\d+)", msg)
+    return int(m.group(1)) if m else 60
 
 
 def llm(messages, temperature=0.7, model=None, max_tokens=None, extra=None, role="main", provider=None):
@@ -992,7 +1014,7 @@ def llm(messages, temperature=0.7, model=None, max_tokens=None, extra=None, role
             cands.append((p, mdl))
     if not cands:
         raise RuntimeError("Не задан ни GROQ_API_KEY, ни OPENROUTER_API_KEY")
-    last, empty = None, False
+    last, empty, waits = None, False, []
     for p, mdl in cands:
         try:
             r = _chat(p, mdl, messages, temperature, max_tokens, extra)
@@ -1001,9 +1023,14 @@ def llm(messages, temperature=0.7, model=None, max_tokens=None, extra=None, role
             empty = True
         except Exception as e:
             last = e
+            w = limit_seconds(str(e))
+            if w is not None:
+                waits.append(w)
             print("LLM error (%s / %s): %s" % (p, mdl, e), flush=True)
     if empty:
         return ""
+    if waits:
+        raise RateLimit(min(waits))
     raise last
 
 
@@ -1447,8 +1474,8 @@ HTML_PAGE = r"""
         .message-wrapper.user { align-self: flex-end; align-items: flex-end; }
         .message-wrapper.bot { align-self: flex-start; align-items: flex-start; }
         .message { padding: 10px 14px; border-radius: 12px; font-size: var(--fs, 15px); line-height: 1.4; word-wrap: break-word; white-space: pre-wrap; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
-        .user .message { background-color: var(--msg-user); border-bottom-right-radius: 2px; }
-        .bot .message { background-color: var(--msg-bot); border-bottom-left-radius: 2px; }
+        .user .message { background-color: var(--msg-user); border-radius: var(--r-user, 12px); border-bottom-right-radius: min(2px, var(--r-user, 12px)); }
+        .bot .message { background-color: var(--msg-bot); border-radius: var(--r-bot, 12px); border-bottom-left-radius: min(2px, var(--r-bot, 12px)); }
         .bold-text { font-weight: 800; color: var(--bold); }
         .big-text { font-size: 1.3em; font-weight: 700; }
 
@@ -1548,6 +1575,25 @@ HTML_PAGE = r"""
         .attach-btn.listening { color: var(--danger); animation: micPulse 1s ease-in-out infinite; }
         @keyframes micPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
         .speak-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vertical-align: middle; }
+
+        .welcome-center { display: flex; align-items: center; justify-content: center; gap: 10px; }
+        .welcome-center svg { width: 26px; height: 26px; flex-shrink: 0; fill: #fff; stroke: none; }
+        body.custom-theme .welcome-center svg { stroke: #111; stroke-width: 1.6; stroke-linejoin: round; }
+        #call-btn { margin-left: auto; padding-left: 12px; cursor: pointer; display: flex; }
+        #call-btn svg { width: 26px; height: 26px; fill: #fff; }
+        body.custom-theme #call-btn svg { stroke: #111; stroke-width: 1.4; }
+        #new-chat-top { margin-left: 0; }
+        #pinned-bar { display: none; align-items: center; gap: 10px; padding: 7px 14px; background: var(--panel); border-bottom: 1px solid var(--border); flex-shrink: 0; cursor: pointer; font-size: 13px; }
+        #pinned-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        #call-bar { display: none; align-items: center; gap: 12px; padding: 14px; background: var(--panel); border-top: 1px solid var(--border); flex-shrink: 0; }
+        #call-bar.open { display: flex; }
+        #call-status { flex: 1; font-size: 15px; cursor: pointer; }
+        #call-end { border: none; border-radius: 22px; padding: 11px 18px; background: var(--danger); color: #fff; font-size: 15px; cursor: pointer; }
+        body.glass { background-image: radial-gradient(circle at 15% 20%, color-mix(in srgb, var(--accent) 45%, transparent), transparent 55%), radial-gradient(circle at 90% 75%, color-mix(in srgb, var(--accent) 30%, transparent), transparent 50%); }
+        body.glass :is(header, #input-area, #ai-notice, #reply-bar, #attach-bar, #pinned-bar, #call-bar, #sidebar, .modal, #toast, #scroll-down-btn) { background: color-mix(in srgb, var(--panel) 45%, transparent); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
+        body.glass :is(.message, .welcome-center, #text-input) { -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); border: 1px solid color-mix(in srgb, var(--text) 18%, transparent); }
+        body.glass .user .message { background: color-mix(in srgb, var(--msg-user) 50%, transparent); }
+        body.glass .bot .message, body.glass #text-input, body.glass .welcome-center { background: color-mix(in srgb, var(--msg-bot) 45%, transparent); }
     </style>
 </head>
 <body>
@@ -1586,6 +1632,7 @@ HTML_PAGE = r"""
         <div class="modal-title" id="msg-modal-title">Сообщение</div>
         <button id="msg-reply-btn" onclick="replyFromModal()" data-i18n="reply">↩ Ответить</button>
         <button id="msg-edit-btn" onclick="editMessage()" data-i18n="edit">✎ Изменить</button>
+        <button onclick="pinMessage()" data-i18n="pin_msg">📌 Закрепить/Открепить</button>
         <button onclick="copyMessageFromModal()" data-i18n="copy">❐ Копировать</button>
         <button class="danger" onclick="deleteMessage()" data-i18n="delete">🗑️ Удалить</button>
         <button class="cancel" onclick="closeMsgModal()" data-i18n="cancel">Отмена</button>
@@ -1677,6 +1724,21 @@ HTML_PAGE = r"""
                         </div>
 
                         <div class="sp-card">
+                            <div class="section-title" data-i18n="glass">Стиль интерфейса</div>
+                            <div class="opt-row">
+                                <button class="opt-btn" data-glass="0" onclick="setGlass(false)" data-i18n="solid">Обычный</button>
+                                <button class="opt-btn" data-glass="1" onclick="setGlass(true)" data-i18n="glassy">Стекло</button>
+                            </div>
+                        </div>
+                        <div class="sp-card">
+                            <div class="section-title" data-i18n="corners">Углы сообщений</div>
+                            <div class="sub-label" data-i18n="rad_user">Твои сообщения</div>
+                            <input type="range" id="ru-range" min="0" max="24" step="1">
+                            <div class="sub-label" data-i18n="rad_bot">Сообщения Викеда</div>
+                            <input type="range" id="rb-range" min="0" max="24" step="1">
+                        </div>
+
+                        <div class="sp-card">
                             <div class="section-title" data-i18n="time_title">Время сообщений</div>
                             <div class="opt-row">
                                 <button class="opt-btn" data-time="1" onclick="setShowTime(true)" data-i18n="time_on">Показывать</button>
@@ -1738,6 +1800,10 @@ HTML_PAGE = r"""
                             <div class="opt-desc" data-i18n="auto_desc">По умолчанию аккаунт хранится вечно, пока ты сам его не удалишь. Можно включить автоудаление, если не заходить от 3 до 32 месяцев. Каждый заход сбрасывает отсчёт. Не забудь нажать ✓ вверху.</div>
                             <label class="check-row"><input type="checkbox" id="auto-on"><span data-i18n="auto_toggle">Удалять аккаунт, если я долго не захожу</span></label>
                             <div class="fs-row"><span style="font-size:13px;">3</span><input type="range" id="auto-range" min="3" max="32" step="1" value="12"><span style="font-size:13px;">32</span><span class="fs-val" id="auto-val" style="min-width:64px;"></span></div>
+                        </div>
+                        <div class="sp-card">
+                            <div class="section-title" data-i18n="search_title">Поиск в интернете</div>
+                            <label class="check-row"><input type="checkbox" id="web-on"><span data-i18n="search_desc">Разрешить Викеду искать в интернете</span></label>
                         </div>
                         <div class="sp-card">
                             <div class="section-title" data-i18n="proto_title">Протокол Викеда</div>
@@ -1827,6 +1893,10 @@ HTML_PAGE = r"""
             </div>
 
             <div id="auth-reg" style="display:none; flex-direction:column; gap:12px;">
+                <div class="sub-label" data-i18n="app_lang">Язык приложения</div>
+                <select id="auth-lang" class="text-field"><option value="ru">Русский</option><option value="en">English</option></select>
+                <div class="sub-label" data-i18n="bot_lang">Язык Викеда</div>
+                <select id="auth-botlang" class="text-field"></select>
                 <div class="avatar-row">
                     <div class="avatar avatar-big" id="auth-avatar" data-click="1" onclick="viewAvatar('auth')"></div>
                     <div class="avatar-btns">
@@ -1945,6 +2015,9 @@ HTML_PAGE = r"""
     <header>
         <div id="burger-btn" onclick="toggleSidebar()">☰</div>
         <div id="current-chat-title" onclick="scrollToFirst()" title="К первому сообщению" data-i18n-title="to_first">Викед</div>
+        <div id="call-btn" onclick="startCall()" title="Позвонить" data-i18n-title="call">
+            <svg viewBox="0 0 24 24"><path d="M6.6 10.8a15 15 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25 11.4 11.4 0 0 0 3.6.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.57a1 1 0 0 1-.25 1z"/></svg>
+        </div>
         <div id="new-chat-top" onclick="newChatClick()" title="Новый чат" data-i18n-title="new_chat">
             <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M4 4h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-9l-5 4v-4H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/>
@@ -1954,6 +2027,8 @@ HTML_PAGE = r"""
     </header>
 
     <div id="toast"></div>
+
+    <div id="pinned-bar" onclick="nextPin()"><span>📌</span><span id="pinned-text"></span><span onclick="event.stopPropagation(); unpinShown()">✖</span></div>
 
     <div id="chat-wrap">
         <div id="chat-area"></div>
@@ -1977,6 +2052,8 @@ HTML_PAGE = r"""
         <span class="at-text" data-i18n="img_attached">Изображение прикреплено</span>
         <div id="attach-x" onmousedown="event.preventDefault()" onclick="clearImage()">✖</div>
     </div>
+
+    <div id="call-bar"><div id="call-status" onclick="interruptCall()"></div><button id="call-end" onclick="endCall()" data-i18n="call_end">Завершить</button></div>
 
     <div id="input-area">
         <input type="file" id="img-file" accept="image/*" style="display:none">
@@ -2222,6 +2299,12 @@ HTML_PAGE = r"""
             rs_code_ph: 'Link or code from the email', rs_pass_ph: 'New password (Latin, 8+ characters)', rs_save: 'Save new password',
             rs_done: 'Password changed. Now log in with the new password.', rs_fill: 'Fill in all fields.'
         });
+        Object.assign(T.ru, { call: 'Позвонить', call_end: 'Завершить', call_listen: '🎙 Слушаю…', call_think: 'Викед думает…', call_speak: '🔊 Викед говорит (нажми, чтобы перебить)', call_no: 'Этот браузер не поддерживает звонки. Открой в Chrome или Safari.',
+            pin_msg: '📌 Закрепить/Открепить', glass: 'Стиль интерфейса', solid: 'Обычный', glassy: 'Стекло', corners: 'Углы сообщений', rad_user: 'Твои сообщения', rad_bot: 'Сообщения Викеда',
+            search_title: 'Поиск в интернете', search_desc: 'Разрешить Викеду искать в интернете', limit_wait: '⏳ Лимит закончился. Снова можно через {n}', limit_done: '✅ Лимит восстановился, можно продолжать.' });
+        Object.assign(T.en, { call: 'Call', call_end: 'Hang up', call_listen: '🎙 Listening…', call_think: 'Wicked is thinking…', call_speak: '🔊 Wicked is speaking (tap to interrupt)', call_no: "This browser doesn't support calls. Use Chrome or Safari.",
+            pin_msg: '📌 Pin/Unpin', glass: 'Interface style', solid: 'Solid', glassy: 'Glass', corners: 'Message corners', rad_user: 'Your messages', rad_bot: "Wicked's messages",
+            search_title: 'Web search', search_desc: 'Let Wicked search the web', limit_wait: '⏳ Limit reached. Available again in {n}', limit_done: '✅ The limit has reset, you can continue.' });
         const BOT_LANGS = [
             ['ru', 'Русский'], ['en', 'English'], ['uk', 'Українська'], ['de', 'Deutsch'], ['es', 'Español'], ['fr', 'Français'],
             ['it', 'Italiano'], ['pt', 'Português'], ['tr', 'Türkçe'], ['zh', '中文'], ['ja', '日本語'], ['ko', '한국어'], ['ar', 'العربية']
@@ -2399,7 +2482,7 @@ HTML_PAGE = r"""
             en: 'Wicked.\n— A regular AI assistant: calm, polite, to the point.'
         };
         function defaultSettings() {
-            return { name: '', theme: 'dark', animate: true, fontSize: 15, uiScale: 70, lang: 'ru', botLang: 'ru',
+            return { glass: false, radUser: 12, radBot: 12, webSearch: true, name: '', theme: 'dark', animate: true, fontSize: 15, uiScale: 70, lang: 'ru', botLang: 'ru',
                 showTime: true, pronouns: '', about: '', aboutShare: true, avatar: '', autodel: 0, voice: { auto: false, name: '', rate: 1, pitch: 1 }, protocol: DEFAULT_PROTO.ru,
                 bg: { on: false, bright: 100, blur: 0 },
                 custom: { dark: { bg: null, accent: null }, light: { bg: null, accent: null } } };
@@ -2424,6 +2507,9 @@ HTML_PAGE = r"""
                 if (s.bg && typeof s.bg === 'object') settings.bg = { on: !!s.bg.on, bright: Math.min(100, Math.max(20, +s.bg.bright || 100)), blur: Math.min(20, Math.max(0, +s.bg.blur || 0)) };
                 if (typeof s.uiScale === 'number') settings.uiScale = Math.min(110, Math.max(50, Math.round(s.uiScale)));
                 if (typeof s.fontSize === 'number') settings.fontSize = Math.min(24, Math.max(12, Math.round(s.fontSize)));
+                if (typeof s.glass === 'boolean') settings.glass = s.glass;
+                if (typeof s.webSearch === 'boolean') settings.webSearch = s.webSearch;
+                ['radUser', 'radBot'].forEach(k => { if (typeof s[k] === 'number') settings[k] = Math.min(24, Math.max(0, s[k])); });
                 if (s.custom) {
                     ['dark', 'light'].forEach(t => {
                         if (s.custom[t]) settings.custom[t] = { bg: s.custom[t].bg || null, accent: s.custom[t].accent || null };
@@ -2471,6 +2557,11 @@ HTML_PAGE = r"""
             const light = lum(bg) > 0.55;
             const r = document.documentElement.style;
             r.setProperty('--fs', (src.fontSize || 15) + 'px');
+            r.setProperty('--r-user', src.radUser + 'px');
+            r.setProperty('--r-bot', src.radBot + 'px');
+            const cc = src.custom[src.theme];
+            document.body.classList.toggle('glass', !!src.glass);
+            document.body.classList.toggle('custom-theme', !!(cc.bg || cc.accent || src.theme === 'light' || (src.bg && src.bg.on)));
             applyScale(src.uiScale || 70);
             r.setProperty('--bg', bg);
             r.setProperty('--accent', accent);
@@ -2525,6 +2616,10 @@ HTML_PAGE = r"""
             document.getElementById('fs-val').textContent = draft.fontSize + ' px';
             renderVoiceUi();
             const ao = draft.autodel > 0;
+            document.querySelectorAll('[data-glass]').forEach(b => b.classList.toggle('active', (b.dataset.glass === '1') === draft.glass));
+            document.getElementById('ru-range').value = draft.radUser;
+            document.getElementById('rb-range').value = draft.radBot;
+            document.getElementById('web-on').checked = draft.webSearch;
             const arng = document.getElementById('auto-range');
             document.getElementById('auto-on').checked = ao;
             if (ao) arng.value = draft.autodel;
@@ -2566,6 +2661,9 @@ HTML_PAGE = r"""
             document.getElementById('sc-val').textContent = draft.uiScale + '%';
             applyTheme(draft);
         });
+        function setGlass(v) { draft.glass = v; applyTheme(draft); renderSettings(); }
+        [['ru-range', 'radUser'], ['rb-range', 'radBot']].forEach(p => document.getElementById(p[0]).addEventListener('input', function () { draft[p[1]] = +this.value; applyTheme(draft); }));
+        document.getElementById('web-on').addEventListener('change', function () { draft.webSearch = this.checked; });
         // ---------- АВАТАР И НИК ----------
         function renderAvatar(el, src, name) {
             if (src) { el.style.backgroundImage = 'url("' + src + '")'; el.textContent = ''; }
@@ -2727,6 +2825,7 @@ HTML_PAGE = r"""
                 bgLayer.style.display = 'none';
                 bgLayer.style.backgroundImage = 'none';
             }
+            applyTheme(settingsPage.classList.contains('open') ? draft : settings);
             updateBgUi();
         }
         function updateBgUi() {
@@ -3046,10 +3145,37 @@ HTML_PAGE = r"""
                 showWelcomeCard();
             }
             chat.messages.forEach((msg, index) => renderMessage(msg, index, index === animIdx));
+            renderPins();
 
             closeAllModals();
             chatArea.scrollTop = chatArea.scrollHeight;
             updateScrollBtn();
+        }
+
+        let pinPos = 0, pinShown = -1;
+        function renderPins() {
+            const chat = activeChat();
+            const list = chat ? chat.messages.map((m, i) => m.pinned ? i : -1).filter(i => i >= 0) : [];
+            document.getElementById('pinned-bar').style.display = list.length ? 'flex' : 'none';
+            if (!list.length) return;
+            pinPos %= list.length;
+            pinShown = list[pinPos];
+            const m = chat.messages[pinShown];
+            document.getElementById('pinned-text').textContent = (pinPos + 1) + '/' + list.length + '  ' + (stripBold(getText(m)) || t('photo_title'));
+        }
+        function nextPin() {
+            const w = chatArea.querySelector('[data-i="' + pinShown + '"]');
+            if (w) w.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            pinPos++; renderPins();
+        }
+        function unpinShown() {
+            const c = activeChat();
+            if (c && c.messages[pinShown]) { c.messages[pinShown].pinned = false; saveDB(); renderPins(); }
+        }
+        function pinMessage() {
+            const c = activeChat();
+            if (c && activeMsgIndex !== null) { const m = c.messages[activeMsgIndex]; m.pinned = !m.pinned; saveDB(); }
+            closeMsgModal(); renderPins();
         }
 
         let toastTimer;
@@ -3073,8 +3199,10 @@ HTML_PAGE = r"""
         function showWelcomeCard() {
             const d = document.createElement('div');
             d.className = 'welcome-center';
-            d.textContent = welcomeText();
+            d.innerHTML = '<svg viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 10-13h-7z"/></svg><span></span>';
+            d.querySelector('span').textContent = welcomeText();
             chatArea.appendChild(d);
+            renderPins();
         }
 
         function createNewChat() {
@@ -3201,7 +3329,7 @@ HTML_PAGE = r"""
             currentChat.messages.push(userMsg);
             renderMessage(userMsg, currentChat.messages.length - 1, true);
             textInput.value = '';
-            textInput.focus(); // клавиатура остаётся открытой
+            if (!callOn) textInput.focus(); // клавиатура остаётся открытой
             currentChat.timestamp = Date.now();
             saveDB();
 
@@ -3235,7 +3363,9 @@ HTML_PAGE = r"""
                     pronouns: settings.pronouns,
                     about: settings.aboutShare ? settings.about : '',
                     protocol: settings.protocol,
-                    reply_to: replyText || ''
+                    reply_to: replyText || '',
+                    web_search: settings.webSearch,
+                    voice: callOn
                 })
             });
             if (response.status === 401) { forceLogout(); throw new Error('auth'); }
@@ -3267,13 +3397,14 @@ HTML_PAGE = r"""
                         sources: data.sources || [],
                         ts: Date.now()
                     };
+                    if (data.limit) { newBotMsg.variants = ['']; newBotMsg.aborted = true; newBotMsg.limitUntil = Date.now() + data.limit * 1000; }
                     currentChat.messages.push(newBotMsg);
                     saveDB();
                     if (db.activeId === currentChat.id) {
                         renderMessage(newBotMsg, currentChat.messages.length - 1, true);
-                        if (settings.voice && settings.voice.auto) speakMessage(newBotMsg, data.reply);
+                        if (!callOn && !data.limit && settings.voice && settings.voice.auto) speakMessage(newBotMsg, data.reply);
                     }
-                    ok = data.status !== 'Ошибка';
+                    ok = !data.limit && data.status !== 'Ошибка';
                 }
                 if (data.new_memory) localStorage.setItem(LK('memory'), data.new_memory);
             } catch (error) {
@@ -3347,9 +3478,10 @@ HTML_PAGE = r"""
         // ---------- СООБЩЕНИЯ ----------
         function renderMessage(msg, msgIndex, animate) {
             normMsg(msg);
-            const anim = !!animate && settings.animate;
+            const anim = !!animate && settings.animate && !callOn;
             const wrapper = document.createElement('div');
             wrapper.className = 'message-wrapper ' + msg.sender + (anim ? ' anim-in' : '');
+            wrapper.dataset.i = msgIndex;
 
             if (msg.sender === 'bot') {
                 const statusDiv = document.createElement('div');
@@ -3423,7 +3555,8 @@ HTML_PAGE = r"""
 
             if (msg.sender === 'bot' && msg.aborted) {
                 msgDiv.classList.add('msg-stopped');
-                msgDiv.textContent = '■ ' + t('stopped');
+                if (msg.limitUntil) countdown(msgDiv, msg.limitUntil);
+                else msgDiv.textContent = '■ ' + t('stopped');
                 addControls();
             } else if (anim && msg.sender === 'bot') {
                 const start = (typeof msg.cut === 'number') ? msg.cut : 0;
@@ -3444,6 +3577,21 @@ HTML_PAGE = r"""
                 addControls();
             }
             chatArea.scrollTop = chatArea.scrollHeight;
+        }
+
+        function limitText(until) {
+            let s = Math.ceil((until - Date.now()) / 1000);
+            if (s <= 0) return t('limit_done');
+            const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+            s %= 60;
+            return t('limit_wait', { n: (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s).padStart(2, '0') });
+        }
+        function countdown(el, until) {
+            el.textContent = limitText(until);
+            const id = setInterval(() => {
+                if (el.isConnected) el.textContent = limitText(until);
+                if (!el.isConnected || Date.now() >= until) clearInterval(id);
+            }, 1000);
         }
 
         function buildControls(msg, msgIndex) {
@@ -3635,6 +3783,11 @@ HTML_PAGE = r"""
             try {
                 const data = await askServer(userPrompt, getChatHistoryText(chat, userIdx), abortCtl.signal, (chat.messages[userIdx].reply || {}).text || '');
 
+                if (data.limit) {
+                    showToast(limitText(Date.now() + data.limit * 1000), 6000);
+                    abortCtl = null; busy = false; setSendBtn(); openChat(db.activeId);
+                    return;
+                }
                 const m = normMsg(chat.messages[msgIndex]);
                 m.variants.push(data.reply);
                 m.currentVariant = m.variants.length - 1;
@@ -3767,6 +3920,10 @@ HTML_PAGE = r"""
             readAvatarFile(f, data => { authAvatar = data; renderAuthAvatar(); });
         });
         $a('auth-nick').addEventListener('input', renderAuthAvatar);
+        BOT_LANGS.forEach(x => $a('auth-botlang').add(new Option(x[1], x[0])));
+        $a('auth-lang').value = curLang;
+        $a('auth-botlang').value = curLang;
+        $a('auth-lang').addEventListener('change', function () { $a('auth-botlang').value = this.value; applyLang(this.value); });
         ['auth-email', 'auth-pass', 'auth-code'].forEach(id => $a(id).addEventListener('keypress', e => { if (e.key === 'Enter') { e.preventDefault(); authSubmit(); } }));
 
         async function authSubmit() {
@@ -3791,6 +3948,7 @@ HTML_PAGE = r"""
                     body.pronouns = $a('auth-gender').value;
                     body.about = $a('auth-about').value.trim();
                     body.avatar = authAvatar;
+                    try { localStorage.setItem('wicked_reglang_' + email, JSON.stringify({ lang: $a('auth-lang').value, botLang: $a('auth-botlang').value })); } catch (e) {}
                 }
                 setAuthBusy(true);
                 const r = await apiPost(authMode === 'register' ? '/api/register/start' : '/api/login/start', body);
@@ -3840,6 +3998,8 @@ HTML_PAGE = r"""
                 try { s = JSON.parse(localStorage.getItem(key)) || {}; } catch (e) {}
                 if (s.theme !== 'dark' && s.theme !== 'light') s.theme = 'dark';
                 s.name = p.nick || ''; s.pronouns = p.pronouns || ''; s.about = p.about || ''; s.avatar = p.avatar || ''; s.autodel = p.autodel || 0;
+                const rl = JSON.parse(localStorage.getItem('wicked_reglang_' + d.email) || 'null');
+                if (rl) { s.lang = rl.lang; s.botLang = rl.botLang; s.protocol = DEFAULT_PROTO[rl.lang]; localStorage.removeItem('wicked_reglang_' + d.email); }
                 localStorage.setItem(key, JSON.stringify(s));
                 localStorage.setItem('wicked_session', JSON.stringify({ token: d.token, uid: uid, email: d.email }));
             } catch (e) {}
@@ -4357,6 +4517,70 @@ HTML_PAGE = r"""
             }
         }
 
+        // ---------- ЗВОНОК ----------
+        var callOn = false;
+        let callRec = null, callSeq = 0, callTimer = null;
+        function callState(k) { $a('call-status').textContent = t(k); }
+        function startCall() {
+            if (!SR || !hasTTS) { showToast(t('call_no'), 4000); return; }
+            if (callOn) return;
+            if (listening && rec) rec.stop();
+            stopSpeak();
+            window.speechSynthesis.speak(new SpeechSynthesisUtterance(' ')); // разблокирует звук на iPhone
+            callOn = true; callSeq++;
+            textInput.blur();
+            $a('input-area').style.display = 'none';
+            $a('call-bar').classList.add('open');
+            callListen(callSeq);
+        }
+        function endCall() {
+            callOn = false; callSeq++;
+            clearTimeout(callTimer); clearInterval(callTimer);
+            if (callRec) callRec.abort();
+            stopSpeak();
+            $a('call-bar').classList.remove('open');
+            $a('input-area').style.display = '';
+        }
+        function callListen(seq) {
+            if (!callOn || seq !== callSeq) return;
+            if (busy) { callTimer = setTimeout(() => callListen(seq), 500); return; }
+            callState('call_listen');
+            let heard = '';
+            const r = callRec = new SR();
+            r.lang = VOICE_LANG[settings.botLang] || 'ru-RU';
+            r.interimResults = true;
+            r.onresult = e => {
+                heard = Array.from(e.results).map(x => x[0].transcript).join('');
+                if (seq === callSeq) $a('call-status').textContent = '🎙 ' + heard;
+            };
+            r.onerror = e => { if (['not-allowed', 'service-not-allowed', 'audio-capture'].indexOf(e.error) >= 0) { endCall(); showToast(t('mic_err'), 3500); } };
+            r.onend = () => {
+                if (!callOn || seq !== callSeq) return;
+                if (heard.trim()) callAnswer(heard.trim(), seq);
+                else callTimer = setTimeout(() => callListen(seq), 400);
+            };
+            try { r.start(); } catch (e) { callTimer = setTimeout(() => callListen(seq), 800); }
+        }
+        async function callAnswer(text, seq) {
+            callState('call_think');
+            textInput.value = text;
+            await sendMessage();
+            if (!callOn || seq !== callSeq) return;
+            const c = activeChat();
+            const m = c && c.messages[c.messages.length - 1];
+            const say = !m || m.sender !== 'bot' ? '' : (m.limitUntil ? limitText(m.limitUntil) : getText(m));
+            if (!say) return callListen(seq);
+            callState('call_speak');
+            speakText(say);
+            let ticks = 0;
+            callTimer = setInterval(() => {
+                if (++ticks > 3 && !window.speechSynthesis.speaking) { clearInterval(callTimer); callListen(seq); }
+            }, 400);
+        }
+        function interruptCall() {
+            if (window.speechSynthesis.speaking) stopSpeak(); // после этого снова начнётся прослушивание
+        }
+
         // При каждом запуске открывается новый пустой чат, а прошлые остаются в меню чатов
         authReady = true;
         createNewChat();
@@ -4499,6 +4723,16 @@ def chat():
     if protocol:
         extra_lines += ("\n\n14. ПРОТОКОЛ ХАРАКТЕРА, который задал пользователь. Строки с «—» описывают характер, тон и поведение Викеда. "
                         "Следуй им в каждом ответе:\n" + protocol)
+    web_on = data.get('web_search') is not False
+    extra_lines += ("\n\n19. Пользователь часто пишет с опечатками, ошибками, без знаков препинания или не в той раскладке. "
+                    "Догадывайся по смыслу и контексту диалога, что он имел в виду, и отвечай на это. Не исправляй его и не указывай на ошибки, "
+                    "пока не попросит; переспрашивай, только если смысл понять невозможно."
+                    "\n\n20. Всегда продолжай разговор с учётом истории этого чата: понимай «он», «это», «а ещё», «дальше» по предыдущим репликам, "
+                    "не здоровайся заново и не теряй тему.")
+    if not web_on:
+        extra_lines += "\n\n21. ПОИСК ОТКЛЮЧЁН пользователем (это отменяет правило 2): никогда не пиши SEARCH: и OPEN:. Отвечай по своим знаниям; если нужны свежие данные, скажи, что поиск выключен в настройках."
+    if data.get('voice'):
+        extra_lines += "\n\n22. Сейчас идёт голосовой звонок: отвечай коротко и разговорно, без форматирования, списков и ссылок."
     system_content = f"""{base_prompt}
 
 8. ВАЖНО: Твоя долговременная память о пользователе (факты из прошлых чатов):
@@ -4519,7 +4753,7 @@ def chat():
 
         sources, parts, got_any = [], [], False
         for step in range(3):
-            act = parse_action(answer)
+            act = parse_action(answer) if web_on else None
             if not act:
                 break
             kind, arg = act
@@ -4557,7 +4791,12 @@ def chat():
                     seen.add(sc["url"]); uniq.append({"title": sc["title"][:140], "url": sc["url"]})
             return jsonify({"status": status_text, "reply": final_answer, "new_memory": new_memory, "sources": uniq[:12]})
 
+        if not web_on:
+            answer = re.sub(r"(?m)^.*\b(SEARCH|OPEN):.*$", "", answer).strip() or M["noans"]
         return jsonify({"status": "", "reply": answer, "new_memory": new_memory})
+
+    except RateLimit as e:
+        return jsonify({"status": "", "reply": "", "limit": e.seconds, "new_memory": new_memory})
 
     except Exception as e:
         if "No route to host" in str(e):
